@@ -47,6 +47,15 @@ A containerized [Suricata 8.0](https://suricata.io/) sensor that logs HTTP / HTT
 - Values of `token`, `access_token`, `api_key`, `apikey`, `sig`, `signature` and `password` query parameters are replaced with `[REDACTED]`.
 - Raw EVE files stay on the sensor (mode 600) for about an hour after they are shipped.
 
+### Raw archive
+
+Vector also writes every HTTP event to a local archive, in place of syslog-ng's `d_local` on the 7.x sensor: `/raw-log/%Y/%m/%d/%H/%M.log.gz` in the container (UTC, one gzip file per minute), mounted from `/opt/raw-log/pcap_eve` by the upgrade script (`--raw-log-dir`) and from `./raw-log` in the example compose file.
+
+- Each line is the EVE event after masking (the same text as `message` in `lgshlgs`, without the envelope), and is valid JSON.
+- The minute in the path is when Vector wrote the line, not the event timestamp.
+- The archive reads from the same EVE source as Kafka: during a Kafka outage long enough to fill the Kafka buffers, it falls behind too and catches up when Kafka is back.
+- Nothing removes old files. Clean them up on the host, e.g. `find /opt/raw-log/pcap_eve -type f -mtime +30 -delete`.
+
 ### Migrating from the 7.x Lua image
 
 `scripts/upgrade-to-8.0.7.sh` switches a running 7.x sensor (container `suricata`) to this stack. Copy it to the sensor together with `configs/vector.yaml` (same directory), then:

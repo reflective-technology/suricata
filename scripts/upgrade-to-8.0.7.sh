@@ -18,6 +18,7 @@ set -euo pipefail
 IMAGE="public.ecr.aws/zuin/cybereyes/suricata:8.0.7"
 VECTOR_IMAGE="timberio/vector:0.49.0-debian"
 INSTALL_DIR="/opt/suricata-v8"
+RAW_LOG_DIR="/opt/raw-log/pcap_eve"
 PROJECT="suricata-v8"
 OLD_NAME="suricata"
 BACKUP_NAME="suricata-v7-backup"
@@ -51,6 +52,7 @@ Optional:
   --image-archive FILE    docker save archive with both images, for hosts without registry access
   --vector-config FILE    vector.yaml (default: next to this script, or ../configs/vector.yaml)
   --install-dir DIR       where the 8.0 compose file goes (default: $INSTALL_DIR)
+  --raw-log-dir DIR       host directory of the masked raw HTTP archive (default: $RAW_LOG_DIR)
   --ruleset-version V     RULESET_VERSION for Vector (default: $RULESET_VERSION)
   --suricata-mem SIZE     Suricata memory limit (default: $SURICATA_MEM)
   --skip-kafka-check      do not require a TCP connection to Kafka before switching
@@ -97,6 +99,7 @@ while [ $# -gt 0 ]; do
     --image-archive)     IMAGE_ARCHIVE="$2"; shift 2 ;;
     --vector-config)     VECTOR_CONFIG="$2"; shift 2 ;;
     --install-dir)       INSTALL_DIR="$2"; shift 2 ;;
+    --raw-log-dir)       RAW_LOG_DIR="$2"; shift 2 ;;
     --ruleset-version)   RULESET_VERSION="$2"; shift 2 ;;
     --suricata-mem)      SURICATA_MEM="$2"; shift 2 ;;
     --skip-kafka-check)  SKIP_KAFKA_CHECK=1; shift ;;
@@ -156,6 +159,7 @@ fi
 [ -n "$KAFKA_SERVER" ] || { usage >&2; die "--kafka-server is required"; }
 [ -n "$SENSOR_ID" ]    || { usage >&2; die "--sensor-id is required"; }
 [ -n "$PROJECT_ID" ]   || { usage >&2; die "--project-id is required"; }
+case "$RAW_LOG_DIR" in /*) ;; *) die "--raw-log-dir must be an absolute path" ;; esac
 
 command -v docker >/dev/null || die "docker not found"
 docker info >/dev/null 2>&1 || die "cannot talk to the docker daemon (run as root or a docker group member)"
@@ -309,6 +313,7 @@ services:
       - ./vector.yaml:/etc/vector/vector.yaml:ro
       - suricata-log:/var/log/suricata
       - vector-data:/var/lib/vector
+      - $RAW_LOG_DIR:/raw-log
     restart: unless-stopped
     mem_limit: $VECTOR_MEM
     cpus: $VECTOR_CPUS
@@ -332,6 +337,7 @@ About to switch this sensor to Suricata 8.0.7:
   stop + keep   : ${OLD_IMAGE:-(no 7.x container)} as $BACKUP_NAME
   start         : $IMAGE + $VECTOR_IMAGE (compose project $PROJECT in $INSTALL_DIR)
   kafka         : $KAFKA_SERVER (topics lgshlgs, pcap-body-signal-v1)
+  raw archive   : $RAW_LOG_DIR (masked HTTP events, one gzip file per minute)
   sensor        : id=$SENSOR_ID ip=$SENSOR_IP project=$PROJECT_ID ruleset=$RULESET_VERSION
 Syslog output stops: downstream must already consume the pcap_eve pipeline.
 
@@ -344,6 +350,7 @@ LOG_FILE="$INSTALL_DIR/upgrade-$(date +%Y%m%d-%H%M%S).log"
 exec > >(tee -a "$LOG_FILE") 2>&1
 info "log: $LOG_FILE"
 
+mkdir -p "$RAW_LOG_DIR"
 cp "$VECTOR_CONFIG" "$INSTALL_DIR/vector.yaml"
 render_compose > "$COMPOSE_FILE"
 

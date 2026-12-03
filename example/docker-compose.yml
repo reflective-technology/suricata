@@ -1,6 +1,6 @@
 # Suricata 8 sensor with native EVE output and a Vector sidecar that ships it to
 # Kafka (topic lgshlgs, parsed by the cyberconnector-v2 pcap_eve pipeline) and
-# request-body signals to pcap-body-signal-v1.
+# request-body signals to pcap-body-signal-v1, and keeps a masked raw archive in ./raw-log.
 services:
   suricata:
     image: ghcr.io/reflective-technology/suricata:latest
@@ -30,6 +30,8 @@ services:
       - ../configs/vector.yaml:/etc/vector/vector.yaml:ro
       - suricata-log:/var/log/suricata
       - vector-data:/var/lib/vector
+      # masked raw archive of HTTP events, one gzip file per minute
+      - ./raw-log:/raw-log
     restart: unless-stopped
     mem_limit: 1g
     cpus: 1.0

@@ -4,6 +4,7 @@
 # (rules-v2 = the image's request-body and response-body rules are loaded; empty = no
 # rules on this sensor, so bodies are reported as not inspected).
 #   http   -> regex mask on the raw line -> syslog-ng-shaped envelope -> Kafka lgshlgs (tag pcap_eve)
+#             and the masked EVE line -> local raw archive (/raw-log, replaces syslog-ng d_local)
 #   alert  -> parsed (alerts are rare) -> Kafka pcap-body-signal-v1
 #   flow   -> HTTP and HTTP/2 connections only, parsed -> Kafka pcap-body-signal-v1 (type "flow";
 #             connection-level signals, joined downstream on flow_id)
@@ -238,6 +239,32 @@ sinks:
       when_full: block
     acknowledgements:
       enabled: true
+
+  # Local raw archive of HTTP events, in place of syslog-ng's d_local: the masked EVE line
+  # as is (codec text writes only .message, without the Kafka envelope), one gzip file per
+  # minute in UTC, mounted from the host (/opt/raw-log/pcap_eve by the upgrade script).
+  # Masked, as the 7.x archive was (the Lua script masked before sending); raw EVE with
+  # cookies in clear text stays only in the EVE files, which are deleted an hour after
+  # being read. Unlike d_local, each line is valid JSON. Replaying a file through this
+  # pipeline masks it again and changes the [REDACTED:<n>] lengths.
+  # The minute is when Vector wrote the line, not the EVE timestamp (as C_* in d_local).
+  # This shares the EVE source with the Kafka sinks: while Kafka is down long enough to
+  # fill their buffers, reading stops and the archive falls behind with them; the EVE
+  # files hold the backlog, and nothing is dropped. Disk buffer: latency here does not
+  # matter (vectordotdev/vector#23605 only delays a quiet sensor's last line).
+  # Nothing removes old archive files: clean them up on the host (e.g. find -mtime).
+  raw_archive:
+    type: file
+    inputs: [http_envelope]
+    path: "/raw-log/%Y/%m/%d/%H/%M.log.gz"
+    timezone: UTC
+    encoding:
+      codec: text
+    compression: gzip
+    buffer:
+      type: disk
+      max_size: 1073741824
+      when_full: block
 
   metrics:
     type: prometheus_exporter
