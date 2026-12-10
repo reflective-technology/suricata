@@ -125,6 +125,20 @@ function calculate_response_body_length()
     return total_size
 end
 
+-- libhtp joins a header that occurs more than once in one transaction with
+-- ", ". For Host this happens when the capture lacks the segment that ends one
+-- request's headers: the next request on the connection is parsed into the same
+-- transaction, and url_domain becomes "a.example, a.example". A host name
+-- cannot contain a comma, so the first value is the host of the request whose
+-- URI this event carries.
+local function first_host_value(value)
+    local first = value:match("^%s*([^,]-)%s*,")
+    if first and first ~= "" then
+        return first
+    end
+    return value
+end
+
 function extract_http_variables()
     local timestring = SCPacketTimeString()
     local timestamp = ""
@@ -143,7 +157,7 @@ function extract_http_variables()
 
     local method = HttpGetRequestLine() or ""
     method = method:match("^(%S+)") or ""
-    local hostname = HttpGetRequestHost() or ""
+    local hostname = first_host_value(HttpGetRequestHost() or "")
     local uri = HttpGetRequestUriRaw() or ""
     local status_line = HttpGetResponseLine() or ""
     local status = status_line:match("HTTP/[%d%.]+%s+(%d+)") or ""
@@ -186,6 +200,7 @@ function extract_http_variables()
     -- unless REDACT_SENSITIVE_HEADERS=false for a client that needs them raw.
     local authorization = HttpGetRequestHeader("Authorization") or ""
     if redact_sensitive_headers and authorization ~= "" then authorization = "[REDACTED]" end
+    -- The Host header stays as received, so a repeated value remains visible.
     local host = HttpGetRequestHeader("Host") or ""
     local etag = HttpGetResponseHeader("ETag") or ""
     local last_modified = HttpGetResponseHeader("Last-Modified") or ""
