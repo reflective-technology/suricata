@@ -1,0 +1,68 @@
+# HTTP/2 response bodies on Suricata 7.0.15 with file-store
+
+Question: CyberEyes' raw-body mode (the Lua output) only covers HTTP/1.1, because
+the 7.x Lua `HttpGet*` functions read libhtp transactions only. Can Suricata
+7.0.15 hand over HTTP/2 (cleartext, h2c) response bodies through file-store v2?
+
+## Findings (2026-12-15)
+
+Image `public.ecr.aws/zuin/cybereyes/suricata:7.0.15` (build has
+`HTTP2_DECOMPRESSION`), single thread, `h2c.pcap` from `make_h2c_pcap.py`:
+
+| case | Content-Encoding | 7.0.15 | 8.0.7 |
+|---|---|---|---|
+| 200 KB body, 13 DATA frames | - | complete | complete |
+| 3 MB body | - | complete | complete |
+| two streams, DATA frames interleaved | - | both complete | both complete |
+| `Upgrade: h2c` from HTTP/1.1 | - | complete | complete |
+| 80 KB text | gzip | complete, stored decompressed | same |
+| 80 KB text | br | complete, stored decompressed | same |
+| 80 KB / 1 MB text | deflate, raw DEFLATE data | **last 10 KB / 16 KB missing**, file still `CLOSED` | complete |
+| 80 KB text | deflate, zlib format (RFC 9110) | **no file at all**, `failed_decompression` anomaly | same |
+
+- **file-store v2 gets HTTP/2 response bodies on 7.0.15.** Plain, gzip and br
+  bodies are stored whole, byte for byte, with `fileinfo.state=CLOSED`; compressed
+  bodies are stored decompressed. A 3 MB body and interleaved streams are fine.
+- **`Content-Encoding: deflate` is the gap.** zlib-format deflate fails to
+  decompress and nothing is stored, on 7.0.15 and 8.0.7 alike. Raw-deflate data
+  is stored without its tail on 7.0.15, and the file is still marked `CLOSED`, so
+  nothing in the event shows it is short; 8.0.7 stores it whole. Servers rarely
+  send deflate (nginx and Apache send gzip or br), so how much production traffic
+  this hits needs a look at the real `content-encoding` values.
+- **Correlating a stored body with its request**: the `fileinfo` event carries
+  `flow_id`, `http.url`, `http.http2.stream_id`, `tx_id` and `fileinfo.sha256`;
+  the file is `filestore/<sha256[0:2]>/<sha256>`. `fileinfo.filename` is empty
+  for HTTP/2.
+- **7.0.15 leaves `http.hostname` empty for HTTP/2** (the `:authority` header is
+  only in `request_headers`); 8.0.7 fills it in.
+- 7.0.15 also raises `invalid_http1_settings` on an `HTTP2-Settings` value that
+  uses the base64url characters `-` / `_`; the upgrade still works.
+
+Not covered: TLS-decrypted traffic from Gigamon (whether its output still starts
+with the HTTP/2 connection preface), captures that start mid-connection (HPACK
+state is lost), request bodies, CPU and disk cost of storing every body, and
+production traffic.
+
+## Pitfalls found while building the pcap
+
+Real stacks do these; a hand-made pcap must too, or Suricata drops data and the
+result looks like a Suricata bug:
+
+- TCP: the receiver must ACK within its window. Sending past 65535 bytes without
+  an ACK gives `stream.est_packet_out_of_window` and the file ends `TRUNCATED`.
+- HTTP/2: the client raises the flow-control window (`SETTINGS_INITIAL_WINDOW_SIZE`
+  and a connection `WINDOW_UPDATE`), as browsers do.
+
+## Running
+
+Needs Docker, python3, scapy and brotli.
+
+```bash
+./run.sh                                                                     # 7.0.15
+OUT=$PWD/results-8.0.7 IMAGE=public.ecr.aws/zuin/cybereyes/suricata:8.0.7-rc8 ./run.sh
+```
+
+`filestore.yaml` stores what `filestore.rules` marks (every HTTP/2 response,
+`flow:to_client; filestore;`); `compare.py` checks each expected stream against
+the stored file and exits non-zero when any differs, which it does today
+because of the two deflate cases.

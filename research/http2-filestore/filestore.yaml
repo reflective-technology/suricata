@@ -1,0 +1,53 @@
+%YAML 1.1
+---
+# Minimal 7.0 config: HTTP/2 parsing, EVE http/http2/fileinfo, file-store v2.
+default-log-dir: /var/log/suricata
+outputs:
+  - eve-log:
+      enabled: yes
+      filetype: regular
+      filename: eve.json
+      types:
+        - http:
+            extended: yes
+        - http2
+        - anomaly:
+            enabled: yes
+            types:
+              decode: yes
+              stream: yes
+              applayer: yes
+        - stats:
+            totals: yes
+        - files:
+            force-magic: no
+            force-hash: [sha256]
+  - file-store:
+      version: 2
+      enabled: yes
+      dir: filestore
+      # store only what a rule marks with filestore
+      force-filestore: no
+      stream-depth: 0
+app-layer:
+  protocols:
+    http:
+      enabled: yes
+      libhtp:
+        default-config:
+          personality: IDS
+          request-body-limit: 0
+          response-body-limit: 0
+    http2:
+      enabled: yes
+stream:
+  reassembly:
+    depth: 0
+default-rule-path: /r
+rule-files:
+  - filestore.rules
+logging:
+  default-log-level: info
+  outputs:
+    - console:
+        enabled: yes

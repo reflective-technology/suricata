@@ -1,0 +1,2 @@
+# store every HTTP/2 response body
+alert http2 any any -> any any (msg:"h2 response body stored"; flow:to_client; filestore; sid:9900001; rev:1;)
