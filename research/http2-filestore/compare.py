@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compare file-store output with the expected HTTP/2 response bodies.
 
-usage: compare.py RESULTS_DIR   (holds expected.tsv and suricata/)
+usage: compare.py RESULTS_DIR [DETECT_ONLY]   (RESULTS_DIR holds expected.tsv and suricata/)
 For each expected stream: is there a fileinfo event, was it stored, and does
 the stored file equal the body as sent on the wire or as decoded.
 """
@@ -12,6 +12,7 @@ import os
 import sys
 
 out = sys.argv[1]
+detect_only = len(sys.argv) > 2 and sys.argv[2] == "1"
 log = os.path.join(out, "suricata")
 
 with open(os.path.join(out, "expected.tsv")) as f:
@@ -63,9 +64,39 @@ for x in expected:
                  "%s/%s" % (fi.get("state"), "stored" if fi.get("stored") else "not stored"),
                  "%s/%s" % (fi.get("size"), x["decoded_size"]), content, "OK" if ok else "FAIL"))
 
-header = ("case", "stream", "path", "encoding", "state", "size/expected", "content", "result")
-widths = [max(len(str(r[i])) for r in rows + [header]) for i in range(len(header))]
-for r in [header] + rows:
+hits = {}
+for e in events:
+    if e["event_type"] == "alert" and e["alert"]["signature"].startswith("det "):
+        _, proto, kw, name, stream, pos = e["alert"]["signature"].split()
+        hits.setdefault((name, stream, proto, kw), set()).add(pos)
+
+if detect_only:
+    print("file-store off: no stored bodies to compare")
+    ok_all = True
+else:
+    header = ("case", "stream", "path", "encoding", "state", "size/expected", "content", "result")
+    widths = [max(len(str(r[i])) for r in rows + [header]) for i in range(len(header))]
+    for r in [header] + rows:
+        print("  ".join(str(c).ljust(w) for c, w in zip(r, widths)))
+    print("ALL OK" if ok_all else "SOME FAILED")
+
+# Detection: which body markers (HEAD / MID / TAIL) each rule keyword matched
+print()
+with open(os.path.join(log, "console.txt")) as f:
+    for line in f:
+        if "rules successfully loaded" in line or line.startswith("Error") or "error" in line.lower():
+            print(line.rstrip())
+groups = [(p, k) for p in ("http", "http2") for k in ("file.data", "http.response_body")]
+drows = []
+for x in expected:
+    row = [x["case"], x["stream"], x["encoding"]]
+    for proto, kw in groups:
+        got = hits.get((x["case"], x["stream"], proto, kw), set())
+        row.append("".join(p[0] if p in got else "-" for p in ("HEAD", "MID", "TAIL")))
+    drows.append(row)
+dheader = ["case", "stream", "encoding"] + ["%s %s" % g for g in groups]
+widths = [max(len(str(r[i])) for r in drows + [dheader]) for i in range(len(dheader))]
+print("detection (H/M/T = marker at body head / middle / tail matched):")
+for r in [dheader] + drows:
     print("  ".join(str(c).ljust(w) for c, w in zip(r, widths)))
-print("ALL OK" if ok_all else "SOME FAILED")
 sys.exit(0 if ok_all else 1)

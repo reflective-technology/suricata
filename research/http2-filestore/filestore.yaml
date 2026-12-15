@@ -8,6 +8,7 @@ outputs:
       filetype: regular
       filename: eve.json
       types:
+        - alert
         - http:
             extended: yes
         - http2
@@ -46,6 +47,7 @@ stream:
 default-rule-path: /r
 rule-files:
   - filestore.rules
+  - detect.rules
 logging:
   default-log-level: info
   outputs:

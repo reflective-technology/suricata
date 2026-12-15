@@ -98,6 +98,24 @@ BIG_WINDOW = 0x7FFFFFFF
 CLIENT_START = (PREFACE + frame(SETTINGS, 0, 0, struct.pack(">HI", 0x4, BIG_WINDOW))
                 + frame(WINDOW_UPDATE, 0, 0, struct.pack(">I", BIG_WINDOW - 65535)))
 
+POSITIONS = ("HEAD", "MID", "TAIL")
+
+
+def marker(name, stream, pos):
+    return ("MK-%s-%d-%s" % (name, stream, pos)).encode()
+
+
+def mark(name, stream, body):
+    """Overwrite the start, middle and end of the decoded body with markers
+    that detection rules look for."""
+    body = bytearray(body)
+    for pos in POSITIONS:
+        m = marker(name, stream, pos)
+        at = {"HEAD": 0, "MID": len(body) // 2, "TAIL": len(body) - len(m)}[pos]
+        body[at:at + len(m)] = m
+    return bytes(body)
+
+
 # Each case: name, list of (direction, bytes) exchanges, list of expected streams
 # expected: (case, stream, path, encoding, wire_body, decoded_body)
 expected = []
@@ -105,6 +123,7 @@ cases = []
 
 
 def simple_case(name, path, decoded, encoding=None, ctype="application/octet-stream"):
+    decoded = mark(name, 1, decoded)
     if encoding == "gzip":
         wire = gzip.compress(decoded, mtime=0)
     elif encoding == "deflate":
@@ -139,7 +158,7 @@ simple_case("deflate_raw_1m", "/api3.json", text(10, 1_000_000), "deflate-raw", 
 simple_case("br_80k", "/app.js", text(5, 80_000), "br", "application/javascript")
 
 # 6. two streams on one connection, DATA frames interleaved
-b1, b3 = blob(6, 70_000), text(7, 50_000)
+b1, b3 = mark("interleaved", 1, blob(6, 70_000)), mark("interleaved", 3, text(7, 50_000))
 f1, f3 = data_frames(1, b1), data_frames(3, b3)
 inter = []
 for i in range(max(len(f1), len(f3))):
@@ -155,7 +174,7 @@ expected.append(("interleaved", 1, "/one", "-", b1, b1))
 expected.append(("interleaved", 3, "/three", "-", b3, b3))
 
 # 7. HTTP/1.1 Upgrade: h2c; the response to the upgraded request is stream 1
-b_up = blob(8, 60_000)
+b_up = mark("upgrade", 1, blob(8, 60_000))
 upgrade_req = (b"GET /upgraded.bin HTTP/1.1\r\nHost: h2.example\r\nConnection: Upgrade, HTTP2-Settings\r\n"
                b"Upgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQCAAAAAAIAAAAA\r\nUser-Agent: h2c-test\r\n\r\n")
 switching = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n"
@@ -211,4 +230,17 @@ with open(os.path.join(out_dir, "expected.tsv"), "w") as f:
         f.write("%s\t%d\t%s\t%s\t%d\t%s\t%d\t%s\n" % (
             name, stream, path, enc, len(wire), hashlib.sha256(wire).hexdigest(),
             len(decoded), hashlib.sha256(decoded).hexdigest()))
+# Detection rules: every marker, with both body keywords, under both the
+# "http" (HTTP/1 and HTTP/2) and the "http2" rule header.
+sid = 9910000
+with open(os.path.join(out_dir, "detect.rules"), "w") as f:
+    for name, stream, *_ in expected:
+        for pos in POSITIONS:
+            for proto in ("http", "http2"):
+                for kw in ("file.data", "http.response_body"):
+                    sid += 1
+                    f.write('alert %s any any -> any any (msg:"det %s %s %s %d %s"; flow:to_client; '
+                            '%s; content:"%s"; sid:%d; rev:1;)\n'
+                            % (proto, proto, kw, name, stream, pos, kw, marker(name, stream, pos).decode(), sid))
+
 print("wrote %d packets, %d sessions, %d streams" % (len(pkts), len(cases), len(expected)))

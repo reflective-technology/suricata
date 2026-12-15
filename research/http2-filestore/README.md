@@ -1,8 +1,9 @@
-# HTTP/2 response bodies on Suricata 7.0.15 with file-store
+# HTTP/2 response bodies on Suricata 7.0.15: file-store and detection
 
 Question: CyberEyes' raw-body mode (the Lua output) only covers HTTP/1.1, because
 the 7.x Lua `HttpGet*` functions read libhtp transactions only. Can Suricata
-7.0.15 hand over HTTP/2 (cleartext, h2c) response bodies through file-store v2?
+7.0.15 hand over HTTP/2 (cleartext, h2c) response bodies through file-store v2,
+and can rules match on them (`file.data`, `http.response_body`)?
 
 ## Findings (2026-12-15)
 
@@ -17,7 +18,7 @@ Image `public.ecr.aws/zuin/cybereyes/suricata:7.0.15` (build has
 | `Upgrade: h2c` from HTTP/1.1 | - | complete | complete |
 | 80 KB text | gzip | complete, stored decompressed | same |
 | 80 KB text | br | complete, stored decompressed | same |
-| 80 KB / 1 MB text | deflate, raw DEFLATE data | **last 10 KB / 16 KB missing**, file still `CLOSED` | complete |
+| 80 KB / 1 MB text | deflate, raw DEFLATE data | **last 10 KB / 14 KB missing**, file still `CLOSED` | complete |
 | 80 KB text | deflate, zlib format (RFC 9110) | **no file at all**, `failed_decompression` anomaly | same |
 
 - **file-store v2 gets HTTP/2 response bodies on 7.0.15.** Plain, gzip and br
@@ -37,6 +38,30 @@ Image `public.ecr.aws/zuin/cybereyes/suricata:7.0.15` (build has
   only in `request_headers`); 8.0.7 fills it in.
 - 7.0.15 also raises `invalid_http1_settings` on an `HTTP2-Settings` value that
   uses the base64url characters `-` / `_`; the upgrade still works.
+
+## Detection (2026-12-15)
+
+Every decoded body carries a marker at its head, middle and tail
+(`MK-<case>-<stream>-HEAD` etc.); `detect.rules` (generated with the pcap) has a
+`content` rule for each marker with `file.data` and with `http.response_body`,
+each under both the `http` and the `http2` rule header (120 rules). Run with
+file-store on and with `DETECT_ONLY=1` (no file-store output, no `files` EVE
+output, no `filestore` rule): the results are the same.
+
+| case | 7.0.15 | 8.0.7 |
+|---|---|---|
+| plain 200 KB / 3 MB, interleaved, upgrade, gzip, br | head, middle, tail | head, middle, tail |
+| deflate, raw DEFLATE data (80 KB / 1 MB) | head, middle; **tail missed** | head, middle, tail |
+| deflate, zlib format | **nothing** | **nothing** |
+
+- **Rules see HTTP/2 response bodies on 7.0.15 without file-store.** All 120 rules
+  load; `file.data` and `http.response_body` behave the same, and so do `alert
+  http` and `alert http2`. Compressed bodies are matched after decompression.
+- A marker in the last bytes of a 3 MB body matches: with
+  `stream.reassembly.depth: 0` no inspection limit cut in.
+- Detection has exactly the file-store gaps: the content detection never sees is
+  the content file-store does not store, so the deflate caveats above apply to
+  rules as well.
 
 Not covered: TLS-decrypted traffic from Gigamon (whether its output still starts
 with the HTTP/2 connection preface), captures that start mid-connection (HPACK
@@ -60,9 +85,12 @@ Needs Docker, python3, scapy and brotli.
 ```bash
 ./run.sh                                                                     # 7.0.15
 OUT=$PWD/results-8.0.7 IMAGE=public.ecr.aws/zuin/cybereyes/suricata:8.0.7-rc8 ./run.sh
+DETECT_ONLY=1 OUT=$PWD/results-detect ./run.sh                               # without file-store
 ```
 
 `filestore.yaml` stores what `filestore.rules` marks (every HTTP/2 response,
-`flow:to_client; filestore;`); `compare.py` checks each expected stream against
-the stored file and exits non-zero when any differs, which it does today
-because of the two deflate cases.
+`flow:to_client; filestore;`) plus the generated `detect.rules`; `compare.py`
+checks each expected stream against the stored file, then prints which markers
+each rule keyword matched. It exits non-zero when a stored body differs, which
+it does today because of the deflate cases (in `DETECT_ONLY` mode it only
+reports).
