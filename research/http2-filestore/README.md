@@ -63,6 +63,27 @@ output, no `filestore` rule): the results are the same.
   the content file-store does not store, so the deflate caveats above apply to
   rules as well.
 
+## Live check with curl (2026-12-15)
+
+`live.sh`: nginx (`nginx:alpine`, `listen 8080; http2 on;`, gzip for text and
+JSON) serves h2c; Suricata 7.0.15 shares nginx's network namespace and captures
+`eth0` live (`--pcap=eth0 -k none`) with `filestore.yaml`; curl
+(`curlimages/curl`) sends the requests. 2524 packets, 0 dropped.
+
+| curl | curl saw | EVE `http` | stored body |
+|---|---|---|---|
+| `--http2-prior-knowledge` 3 MB binary | HTTP/2 | `version: "2"`, stream 1 | 3 000 000 bytes, equal to the file |
+| `--http2-prior-knowledge --compressed` 200 KB text | HTTP/2, 35 280 bytes gzip | `version: "2"`, `content-encoding: gzip` | 200 000 bytes, decompressed, equal |
+| `--http2-prior-knowledge`, two URLs | HTTP/2, one connection | `version: "2"`, streams 1 and 3 | both equal |
+| `--http2` (`Upgrade: h2c`) | **HTTP/1.1**: nginx ignores the upgrade | `version: HTTP/1.1` | not stored (the rule marks HTTP/2 only) |
+
+- Live traffic from curl gives the same result as the pcap: Suricata 7.0.15 logs
+  the HTTP/2 transactions and stores their bodies whole.
+- To make curl speak HTTP/2 over `http://`, use `--http2-prior-knowledge`;
+  `--http2` asks for an upgrade that nginx does not do, so the request stays
+  HTTP/1.1.
+- `http.hostname` is empty for the HTTP/2 events, as in the pcap run.
+
 Not covered: TLS-decrypted traffic from Gigamon (whether its output still starts
 with the HTTP/2 connection preface), captures that start mid-connection (HPACK
 state is lost), request bodies, CPU and disk cost of storing every body, and
@@ -86,6 +107,7 @@ Needs Docker, python3, scapy and brotli.
 ./run.sh                                                                     # 7.0.15
 OUT=$PWD/results-8.0.7 IMAGE=public.ecr.aws/zuin/cybereyes/suricata:8.0.7-rc8 ./run.sh
 DETECT_ONLY=1 OUT=$PWD/results-detect ./run.sh                               # without file-store
+./live.sh                                   # live: nginx h2c + curl, pulls nginx:alpine and curlimages/curl
 ```
 
 `filestore.yaml` stores what `filestore.rules` marks (every HTTP/2 response,
