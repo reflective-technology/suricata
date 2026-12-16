@@ -30,14 +30,38 @@ Image `public.ecr.aws/zuin/cybereyes/suricata:7.0.15` (build has
   nothing in the event shows it is short; 8.0.7 stores it whole. Servers rarely
   send deflate (nginx and Apache send gzip or br), so how much production traffic
   this hits needs a look at the real `content-encoding` values.
-- **Correlating a stored body with its request**: the `fileinfo` event carries
-  `flow_id`, `http.url`, `http.http2.stream_id`, `tx_id` and `fileinfo.sha256`;
-  the file is `filestore/<sha256[0:2]>/<sha256>`. `fileinfo.filename` is empty
-  for HTTP/2.
+- **Correlating a stored body with its request**: see "Pairing a stored body
+  with its request" below. The file is `filestore/<sha256[0:2]>/<sha256>`;
+  `fileinfo.filename` is empty for HTTP/2.
 - **7.0.15 leaves `http.hostname` empty for HTTP/2** (the `:authority` header is
   only in `request_headers`); 8.0.7 fills it in.
 - 7.0.15 also raises `invalid_http1_settings` on an `HTTP2-Settings` value that
   uses the base64url characters `-` / `_`; the upgrade still works.
+
+## Pairing a stored body with its request (2026-12-16)
+
+`pair.py`, used by `compare.py` and `live.sh`, pairs each `fileinfo` event with
+the `http` event of the same transaction; the URL and stream id of the paired
+`http` event then say which body it is (no more matching on the URL alone,
+which repeats in real traffic).
+
+| key | HTTP/1 | HTTP/2 |
+|---|---|---|
+| `fileinfo` event | `flow_id` + `fileinfo.tx_id` | `flow_id` + `http.http2.stream_id` |
+| `http` event | `flow_id` + top-level `tx_id` | `flow_id` + `http.http2.stream_id` |
+
+- **`flow_id` + `tx_id` does not work for HTTP/2**:
+  - 8.0.7 writes HTTP/2 `http` events **without a top-level `tx_id`** (7.0.15
+    has it). Pairing on `tx_id` alone found 0 of 9 on 8.0.7.
+  - After an HTTP/1.1 `Upgrade: h2c`, HTTP/2 transactions are numbered from 0
+    again on the same flow: the `101` response and the first HTTP/2 response
+    are both `tx_id 0`.
+  - The `fileinfo` event has `tx_id` only as `fileinfo.tx_id`, not at the top level.
+- `flow_id` + `stream_id` pairs every HTTP/2 body on both versions (stream ids
+  are not reused within a connection). Where the `http` event has a `tx_id`
+  (7.0.15), it equals `fileinfo.tx_id` for every pair.
+- Result: pcap 9 of 9 and live 5 of 5 (4 HTTP/2 + 1 HTTP/1.1) paired, on 7.0.15
+  and 8.0.7.
 
 ## Detection (2026-12-15)
 

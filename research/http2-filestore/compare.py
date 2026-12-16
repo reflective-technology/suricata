@@ -2,7 +2,9 @@
 """Compare file-store output with the expected HTTP/2 response bodies.
 
 usage: compare.py RESULTS_DIR [DETECT_ONLY]   (RESULTS_DIR holds expected.tsv and suricata/)
-For each expected stream: is there a fileinfo event, was it stored, and does
+Each fileinfo event is paired with its http event (HTTP/2: flow_id +
+stream_id, HTTP/1: flow_id + tx_id; see pair.py); the paired http event's URL
+and stream id say which expected body it is. Then: was it stored, and does
 the stored file equal the body as sent on the wire or as decoded.
 """
 import csv
@@ -10,6 +12,9 @@ import hashlib
 import json
 import os
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from pair import pair_files, stream_id  # noqa: E402
 
 out = sys.argv[1]
 detect_only = len(sys.argv) > 2 and sys.argv[2] == "1"
@@ -30,16 +35,24 @@ print("eve events:", ", ".join("%s=%d" % kv for kv in sorted(by_type.items())))
 app_protos = sorted({e.get("app_proto", "-") for e in events if e["event_type"] == "fileinfo"})
 print("fileinfo app_proto:", ", ".join(app_protos) or "-")
 
+# fileinfo -> http event (pair.py); the http event names the body
 files = {}
-for e in events:
-    if e["event_type"] == "fileinfo":
-        # HTTP/2 fileinfo has no filename in 7.0: key on the request URL
-        files.setdefault(e.get("http", {}).get("url"), []).append(e)
+pairs = pair_files(events)
+problems = [(fi, p) for fi, _, p in pairs if p]
+print("fileinfo paired with its http event: %d of %d"
+      " (HTTP/2 by flow_id + stream_id, HTTP/1 by flow_id + tx_id; tx_id agrees where both have it)"
+      % (len(pairs) - len(problems), len(pairs)) if not problems else
+      "fileinfo pairing problems: %d of %d" % (len(problems), len(pairs)))
+for fi, p in problems:
+    print("  %s: %s" % (fi.get("http", {}).get("url"), p))
+for fi, h, p in pairs:
+    if h is not None and p is None:
+        files.setdefault((h["http"].get("url"), str(stream_id(h))), []).append(fi)
 
 rows = []
 ok_all = True
 for x in expected:
-    found = files.get(x["path"], [])
+    found = files.get((x["path"], x["stream"]), [])
     if not found:
         rows.append((x["case"], x["stream"], x["path"], x["encoding"], "no fileinfo", "", "", ""))
         ok_all = False

@@ -11,8 +11,9 @@
 #   2. --http2-prior-knowledge --compressed, 200 KB text (nginx gzips it)
 #   3. --http2-prior-knowledge, two files on one connection
 #   4. --http2 (Upgrade: h2c, which nginx ignores, so this one is HTTP/1.1)
-# Then it prints the EVE http and fileinfo events and checks each stored body
-# against the file nginx served.
+# Then it prints the EVE http and fileinfo events, pairs each fileinfo with its
+# http event (HTTP/2: flow_id + stream_id, HTTP/1: flow_id + tx_id; pair.py), and checks each stored body against
+# the file nginx served for the paired request's URL.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -96,9 +97,11 @@ rm -rf "$OUT"
 mkdir -p "$OUT"
 docker cp -q h2live-suricata:/var/log/suricata "$OUT/suricata"
 
-python3 - "$OUT/suricata" "$work/html" <<'PY'
+python3 - "$OUT/suricata" "$work/html" "$HERE" <<'PY'
 import hashlib, json, os, sys
 log, html = sys.argv[1], sys.argv[2]
+sys.path.insert(0, sys.argv[3])
+from pair import pair_files
 served = {}
 for name in os.listdir(html):
     served["/" + name] = hashlib.sha256(open(os.path.join(html, name), "rb").read()).hexdigest()
@@ -113,12 +116,16 @@ for e in events:
             h.get("version", h.get("protocol")), h.get("http2", {}).get("stream_id", "-"),
             h.get("status"), h["url"], enc, h.get("hostname")))
 
-print("\n== EVE fileinfo (stored body vs file nginx served)")
+print("\n== EVE fileinfo, paired with its http event (HTTP/2: flow_id + stream_id, HTTP/1: flow_id + tx_id)")
 ok = True
-for e in events:
-    if e["event_type"] != "fileinfo":
+for e, h, problem in pair_files(events):
+    fi = e["fileinfo"]
+    if problem:
+        print("  PAIRING: %s" % problem)
+        ok = False
         continue
-    fi, url = e["fileinfo"], e["http"].get("url", "").split("?")[0]
+    # the URL comes from the paired http event, not from the fileinfo event
+    url = h["http"].get("url", "").split("?")[0]
     path = os.path.join(log, "filestore", fi["sha256"][:2], fi["sha256"])
     if not fi.get("stored"):
         verdict = "not stored (filestore.rules marks HTTP/2 only)"
@@ -127,8 +134,9 @@ for e in events:
     else:
         verdict = "DIFFERS from the served file"
         ok = False
-    print("  app_proto=%-5s url=%-10s state=%-9s stored=%-5s size=%-8s %s" % (
-        e.get("app_proto"), url, fi.get("state"), fi.get("stored"), fi.get("size"), verdict))
+    print("  flow_id=%s tx_id=%s stream=%-4s app_proto=%-5s url=%-10s state=%-6s stored=%-5s size=%-8s %s" % (
+        e["flow_id"], fi.get("tx_id"), h["http"].get("http2", {}).get("stream_id", "-"), e.get("app_proto"),
+        url, fi.get("state"), fi.get("stored"), fi.get("size"), verdict))
 
 drops = [l.strip() for l in open(os.path.join(log, "console.txt")) if "drop" in l.lower() or "error" in l.lower()]
 for l in drops:
