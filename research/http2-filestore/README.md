@@ -63,6 +63,49 @@ which repeats in real traffic).
 - Result: pcap 9 of 9 and live 5 of 5 (4 HTTP/2 + 1 HTTP/1.1) paired, on 7.0.15
   and 8.0.7.
 
+### Why HTTP/2 tx_ids in EVE have gaps (7.0.15)
+
+A flow's HTTP/2 `tx_id`s in EVE skip numbers (a single request from curl to
+nginx gives 0, 2, 3, 5). Nothing is lost. From the 7.0.15 source
+(`rust/src/http2/http2.rs` `find_or_create_tx`, `parse_frames`;
+`rust/src/http2/logger.rs` `log_http2`):
+
+1. Each stream (request and response) is one transaction.
+2. Each frame on stream 0 (SETTINGS, WINDOW_UPDATE, PING, GOAWAY) gets a
+   transaction of its own, and so a tx_id.
+3. A SETTINGS frame of length 0 is skipped and gets no transaction; every
+   SETTINGS ACK is one.
+4. A transaction is written to EVE only if it has headers, SETTINGS
+   parameters, an error code (GOAWAY, RST_STREAM) or PRIORITY. WINDOW_UPDATE
+   and PING transactions are never written: those are the gaps.
+
+The `/big.bin` flow of `live.sh`:
+
+| tx_id | frame | in EVE |
+|---|---|---|
+| 0 | curl SETTINGS, with parameters | `http`, `http2.request.settings` |
+| 1 | curl WINDOW_UPDATE | no |
+| 2 | stream 1: `GET /big.bin` and its response | `http`, `alert`; `fileinfo` as `fileinfo.tx_id` |
+| 3 | nginx SETTINGS, with parameters | `http`, `http2.response.settings` |
+| 4 | nginx WINDOW_UPDATE | no |
+| 5 | curl GOAWAY when it closes | `http`, `http2.request.error_code: NOERROR` |
+
+The pcap confirms rows 0 to 2: its client sends SETTINGS, WINDOW_UPDATE,
+SETTINGS ACK, HEADERS and EVE has tx 0 and 2. For the live flow no pcap was
+kept, so the WINDOW_UPDATEs at 1 and 4 are read from the gaps and the frames
+curl and nginx send when a connection opens. 8.0.7 is not checked here.
+
+Where the gaps fall depends on which control frames the client and the server
+send, so an HTTP/2 tx_id says nothing about the stream; another reason to pair
+HTTP/2 on `stream_id`.
+
+To list the keys of every event (the fileinfo event has its tx_id only as
+`fileinfo.tx_id`, the stream id is `http.http2.stream_id`):
+
+```bash
+jq -c '{flow_id, event_type, tx_id: (.tx_id // .fileinfo.tx_id), stream_id: .http.http2.stream_id}' results-live/suricata/eve.json
+```
+
 ## Detection (2026-12-15)
 
 Every decoded body carries a marker at its head, middle and tail
