@@ -5,10 +5,12 @@ it cheaper to keep HTTP/2 bodies with pcre captures into alert `pktvars` or with
 file-store, and does either hold at that rate?
 
 **Short answer:** pktvars is the cheaper way, but 5000 req/s is not safe to
-promise yet. With 8 workers on a Linux server it is close when the traffic is
-spread over many connections and the capture ring is enlarged; with few
-connections transactions are lost with or without keeping bodies. See
-[8 workers on a Linux server](#8-workers-on-a-linux-server-2026-12-24).
+promise yet. All runs up to "2500 req/s with the large ring" also paid for one
+rule of ours, `sid:9103007`: its `filemagic` costs about 2 ms per 2 KB POST.
+Without that rule, with 8 workers and an enlarged capture ring on a Linux
+server, 2500 req/s was logged completely over 5 connections too. 5000 req/s was
+mostly complete over 50 connections and still lost transactions over 5. See
+[Cause: `filemagic` in sid 9103007](#cause-filemagic-in-sid-9103007).
 
 ## Setup (2026-12-18)
 
@@ -146,21 +148,100 @@ Share of the requests that were logged, one value per run:
 
 - pktvars wrote about 20 MB/s of EVE when everything was logged (1.7 TB a day);
   the baseline 4.6 MB/s.
-- Not tested here: 2500 req/s, more than 8 workers, `threaded: yes`, a large ring
-  with the baseline. 1000 req/s ran only once, for 10 s (all logged).
+- Not tested here: more than 8 workers, `threaded: yes`, a large ring with the
+  baseline at 5000. 1000 req/s ran only once, for 10 s (all logged).
+
+### 2500 req/s with the large ring
+
+Same server and setup, `RING=100000`, 0.68 Gbps, load average 40 to 52:
+
+| connections | mode | duration | logged | kernel drops |
+|---|---|---|---|---|
+| 50 | pktvars | 30 s | 100 %, 100 %, 100 % | 0, 0, 0 |
+| 50 | pktvars | 90 s | 100 % | 0 |
+| 5 | pktvars | 30 s | 100 %, 85 %, 87 % | 0, 58 844, 41 181 |
+| 5 | baseline | 30 s | 100 %, 100 % | 0, 0 |
+| 5 | baseline | 90 s | **75 %** | 27 038 |
+| 5, one stream at a time (`STREAMS=1`) | baseline | 30 s | 94 % | 27 711 |
+
+- **50 connections hold.** About 2.4 to 2.7 CPUs in the 30 s runs; over 90 s the
+  CPU of the workers did not grow. EVE is about 10 MB/s (0.86 TB a day). Alerts
+  with several values are rare: 50 of 225 000 response alerts in the 90 s run.
+- **With 5 connections one worker is full**, with the baseline too, while the
+  others are at 25 to 60 % or idle. The large ring then only delays the loss: the
+  baseline looks fine for 30 s and loses two connections in the 90 s run. A short
+  run with a large ring can hide an overloaded worker, so look at
+  `worker_cpu_pct` as well as the drops.
+- **The POST connection is the expensive one**: in the baseline 30 s runs,
+  5 connections landed on 4 workers at about 100, 50, 27 and 27 %, which fits two
+  GET connections sharing the 50 % worker and the POST connection (500 req/s of
+  2048-byte bodies) filling one alone, with a tenth of the packets of a GET
+  connection. Concurrent streams are not the reason (`STREAMS=1` loses data too);
+  the next section has the cause.
+- With 5 connections practically every request alert (over 99.9 %) and 6 to 9 %
+  of the response alerts carry more than one value.
+
+### Cause: `filemagic` in sid 9103007
+
+`configs/rules/upload.rules` sid 9103007 (image file name but not image content)
+uses `filemagic:!"image"`. The cost shows on plain JSON POSTs that have no image
+file name, so the file type is evidently looked up for request bodies whether or
+not the rest of the rule could match. One POST connection (5000 requests) replayed
+from a pcap, single thread, engine time:
+
+| rules loaded | 2 KB JSON body | 21-byte body | GET |
+|---|---|---|---|
+| all 8260 | 9.9 s, 10.5 s | 1.2 s | 1.0 s |
+| only 9103007 | **10.7 s** | - | - |
+| all except 9103007 | **1.5 s** | 1.2 s | 1.0 s |
+| none | 0.7 s | - | - |
+
+About 2 ms per POST, so one worker is full at about 500 POST/s, whatever the
+number of connections. The content of the body does not matter much (random words:
+11.2 s, without the rule 1.3 s). `main` (7.x) does not have this rule.
+
+Live runs again without 9103007 (8 workers, `RING=100000`, load average 48 to 63):
+
+| req/s | connections | mode | duration | with 9103007 | without |
+|---|---|---|---|---|---|
+| 2500 | 5 | baseline | 90 s | 75 % | **100 %** |
+| 2500 | 5 | pktvars | 30 s / 90 s | 100 %, 85 %, 87 % (30 s) | **100 %** (90 s) |
+| 5000 | 50 | pktvars | 30 s | 100 %, 100 %, 98 % | 93 %, 100 % |
+| 5000 | 50 | pktvars | 90 s | - | **100 %** |
+| 5000 | 5 | pktvars | 30 s | 44 %, 66 % | 71 %, 45 % |
+
+- At 5000 req/s over 50 connections Suricata needs 1.8 to 2.5 CPUs instead of
+  about 4, and the busiest worker is at 37 to 53 % instead of 86 to 100 %.
+- The 93 % run dropped only 12 packets, on workers that were not busy: 7 gaps
+  ended 7 connections. What stalls the capture is not known; the other services
+  on the server may play a part.
+- 5000 req/s over 5 connections still fails: a GET connection at 1000 req/s takes
+  about half a worker, and several can land on the same one.
+- Removing the rule does not help the ambiguous pktvars: with 5 connections 98 %
+  or more of the request alerts still carry more than one value. Over
+  50 connections at 5000 req/s it was 0.4 to 5.4 % of the response alerts, more
+  than in the runs with the rule.
+- The rule is still in `configs/rules`. Not tried yet: matching the JPEG, PNG and
+  GIF file headers instead of `filemagic`.
 
 ## Conclusion
 
-- At 1000 req/s (and 2500 here) both ways work; **pktvars is the cheaper one**
-  (CPU near the baseline, no files), at 4× the EVE volume, if a body prefix is
-  enough and the ~1 % misattributed captures and lossy binary bodies are
-  acceptable or handled (for example: drop alerts with more than one value).
+- **Rewrite or disable sid 9103007 before sizing anything**; it costs more than
+  all other rules together on POSTs of this size.
+- At 1000 and 2500 req/s both ways work when many connections share the load
+  (pktvars at 2500 also over 5 connections without 9103007); **pktvars is the
+  cheaper one** (CPU near the baseline, no files), at 4× the EVE volume, if a body
+  prefix is enough and the ambiguous captures (up to about 5 % of the response
+  alerts over 50 connections) and lossy binary bodies are acceptable or handled
+  (for example: drop alerts with more than one value). With few busy connections
+  that filter would drop nearly every request body.
 - File-store is needed only for whole bodies, and costs CPU and disk.
 - **5000 req/s is not a question of the body method**: the baseline already
   breaks on 2 CPUs, and on HTTP/2 a drop loses the rest of the connection. Size
   the sensor (CPUs, workers, `ring-size`) on real traffic first, and find out how
   many HTTP/2 connections carry it: a proxy or load balancer in front may use
-  only a few.
+  only a few. The rate on a single connection is a limit of its own that
+  more workers do not lift.
 
 ## Running
 
@@ -169,6 +250,7 @@ Share of the requests that were logged, one value per run:
 ./bench.sh pktvars 1000 45
 WORKERS=8 RING=100000 ./bench.sh pktvars 5000 30                     # 50 connections
 WORKERS=8 RING=100000 RPS_PER_CONN=1000 ./bench.sh pktvars 5000 30   # 5 connections
+WORKERS=8 RING=100000 RPS_PER_CONN=50 ./bench.sh pktvars 2500 90     # 50 connections
 ```
 
 Pulls `nginx:alpine` and builds `h2load:local` (Alpine + nghttp2). Each run
