@@ -1,0 +1,5 @@
+# the two capture rules from issue #75, with a limit high enough to see where the engine stops
+alert http2 any any -> any any (msg:"PKTVARS h2 request body"; flow:to_server; http.request_body; pcre:"/^(?P<pkt_reqbody>.{1,60000})/s"; sid:9990030; rev:1;)
+alert http2 any any -> any any (msg:"PKTVARS h2 response body"; flow:to_client; http.response_body; pcre:"/^(?P<pkt_respbody>.{1,60000})/s"; sid:9990031; rev:1;)
+# any rule on file.data makes the engine wait for the body (see README.md)
+alert http2 any any -> any any (msg:"PKTVARS init file.data"; flow:to_client; file.data; content:"never-matches-7f3a"; noalert; sid:9990099; rev:1;)

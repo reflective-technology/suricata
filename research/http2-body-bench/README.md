@@ -104,8 +104,8 @@ the cost, not the request count alone).
   In a 1000 req/s run checked for it, 123 response alerts had another stream's
   body as their **first** value (e.g. `tiny.txt`'s `ok\n` under `/s/page.html`).
   This check only compares lengths, so 123 is a lower bound, and it cannot prove
-  that the alert's own value is always among them. Nothing in the alert says
-  which value is its own.
+  that the alert's own value is always among them. The values can be paired by
+  their position, see [`../http2-pktvars`](../http2-pktvars/README.md).
 
 ## 8 workers on a Linux server (2026-12-24)
 
@@ -138,8 +138,9 @@ Share of the requests that were logged, one value per run:
   41 %; in the 98 % run with the large ring two workers were full. With
   5 connections at most 5 workers get traffic, so adding workers cannot help,
   and the larger ring did not either.
-- **Few connections make pktvars ambiguous.** More streams share a packet, so
-  more alerts carry several values:
+- **With few connections most request alerts carry several values**, because more
+  streams share a packet. They have to be paired by position
+  ([`../http2-pktvars`](../http2-pktvars/README.md)):
 
   | connections | response alerts with more than one value | request alerts |
   |---|---|---|
@@ -217,7 +218,7 @@ Live runs again without 9103007 (8 workers, `RING=100000`, load average 48 to 63
   on the server may play a part.
 - 5000 req/s over 5 connections still fails: a GET connection at 1000 req/s takes
   about half a worker, and several can land on the same one.
-- Removing the rule does not help the ambiguous pktvars: with 5 connections 98 %
+- Removing the rule does not change the alerts with several values: with 5 connections 98 %
   or more of the request alerts still carry more than one value. Over
   50 connections at 5000 req/s it was 0.4 to 5.4 % of the response alerts, more
   than in the runs with the rule.
@@ -231,10 +232,10 @@ Live runs again without 9103007 (8 workers, `RING=100000`, load average 48 to 63
 - At 1000 and 2500 req/s both ways work when many connections share the load
   (pktvars at 2500 also over 5 connections without 9103007); **pktvars is the
   cheaper one** (CPU near the baseline, no files), at 4× the EVE volume, if a body
-  prefix is enough and the ambiguous captures (up to about 5 % of the response
-  alerts over 50 connections) and lossy binary bodies are acceptable or handled
-  (for example: drop alerts with more than one value). With few busy connections
-  that filter would drop nearly every request body.
+  prefix is enough and losing binary and non-ASCII bytes is acceptable. Alerts
+  with several values need the pairing in
+  [`../http2-pktvars`](../http2-pktvars/README.md); dropping them would lose nearly
+  every request body when few busy connections carry the load.
 - File-store is needed only for whole bodies, and costs CPU and disk.
 - **5000 req/s is not a question of the body method**: the baseline already
   breaks on 2 CPUs, and on HTTP/2 a drop loses the rest of the connection. Size
