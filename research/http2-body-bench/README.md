@@ -4,6 +4,12 @@ Question: we commit to at least 1000 and at most 5000 requests per second. Is
 it cheaper to keep HTTP/2 bodies with pcre captures into alert `pktvars` or with
 file-store, and does either hold at that rate?
 
+**Short answer:** pktvars is the cheaper way, but 5000 req/s is not safe to
+promise yet. With 8 workers on a Linux server it is close when the traffic is
+spread over many connections and the capture ring is enlarged; with few
+connections transactions are lost with or without keeping bodies. See
+[8 workers on a Linux server](#8-workers-on-a-linux-server-2026-12-24).
+
 ## Setup (2026-12-18)
 
 - Suricata `cybereyes/suricata:7.0.15` with this branch's `configs/suricata.yaml`
@@ -61,8 +67,9 @@ an HTTP/2 connection ends the parsing of that connection**: in the second
 baseline run every connection with `tcp.tc_gap: true` in its flow record has
 438 to 528 http events, every one without a gap has all 4503. A browser keeps
 one HTTP/2 connection for the whole session, so a single dropped packet loses
-everything after it, where HTTP/1.1 would lose one transaction. Each mode adds
-load and loses more: pktvars 58 % logged, file-store 3 %. With file-store,
+everything after it, where HTTP/1.1 would lose one transaction. File-store loses
+far more (3 % logged); pktvars (58 %) is within the spread of the two baseline
+runs (45 % and 80 %), so these runs do not show that it is worse. With file-store,
 Suricata's CPU stays low because it stops parsing the broken connections.
 
 So on 2 CPUs here the limit is between 2500 and 5000 req/s for this traffic
@@ -94,7 +101,53 @@ the cost, not the request count alone).
 
   In a 1000 req/s run checked for it, 123 response alerts had another stream's
   body as their **first** value (e.g. `tiny.txt`'s `ok\n` under `/s/page.html`).
-  The alert's own value is always among them, but nothing says which one it is.
+  This check only compares lengths, so 123 is a lower bound, and it cannot prove
+  that the alert's own value is always among them. Nothing in the alert says
+  which value is its own.
+
+## 8 workers on a Linux server (2026-12-24)
+
+Same traffic and rules, `WORKERS=8 CPUS=8`, 5000 req/s (1.36 Gbps) for 30 s, on
+a shared test server (2 × Xeon E5-2686 v4, 72 logical CPUs, load average 40 to 58
+from other services during the runs). Still a Docker veth, not a physical NIC.
+
+Share of the requests that were logged, one value per run:
+
+| connections | mode | ring-size | logged | kernel drops |
+|---|---|---|---|---|
+| 50 | baseline | not set | 100 %, 100 % | 0, 0 |
+| 50 | pktvars | not set | 100 %, 75 %, 98 %, 79 %, 73 % | 0, 5 498, 3, 559, 2 852 |
+| 50 | pktvars | 100000 | 100 %, 100 %, 98 % | 0, 0, 57 |
+| 5 | baseline | not set | 60 %, 82 % | 20 109, 5 247 |
+| 5 | pktvars | not set | 61 %, 23 %, 43 % | 27 571, 18 553, 8 818 |
+| 5 | pktvars | 100000 | 44 %, 66 % | 341 400, 236 505 |
+
+- **The default capture ring is too small.** `configs/suricata.yaml` sets no
+  `ring-size`, so Suricata derives it from `max-pending-packets` (30720) and the
+  number of workers: with 8 workers the log shows 7 695 packets (12 MB) each.
+  More workers means a smaller ring for each. The drops come in a short burst
+  (many connections stop at the same transaction count) while no worker is busy
+  all the time. With 50 connections at most 0.14 % of the packets were dropped,
+  but each gap ends an HTTP/2 connection. `ring-size: 100000` (162 MB per worker) removed most of it.
+  What causes the bursts was not determined.
+- **The load is not spread evenly.** `cluster_flow` keeps a connection on one
+  worker. In the 50-connection runs that logged everything Suricata used about
+  4 CPUs in total, with the busiest worker at 79 to 97 % and the idlest at 17 to
+  41 %; in the 98 % run with the large ring two workers were full. With
+  5 connections at most 5 workers get traffic, so adding workers cannot help,
+  and the larger ring did not either.
+- **Few connections make pktvars ambiguous.** More streams share a packet, so
+  more alerts carry several values:
+
+  | connections | response alerts with more than one value | request alerts |
+  |---|---|---|
+  | 50 | 0.2 to 0.8 % | up to 0.2 % |
+  | 5 | 8 to 9 % | 81 to 98 % |
+
+- pktvars wrote about 20 MB/s of EVE when everything was logged (1.7 TB a day);
+  the baseline 4.6 MB/s.
+- Not tested here: 2500 req/s, more than 8 workers, `threaded: yes`, a large ring
+  with the baseline. 1000 req/s ran only once, for 10 s (all logged).
 
 ## Conclusion
 
@@ -104,18 +157,22 @@ the cost, not the request count alone).
   acceptable or handled (for example: drop alerts with more than one value).
 - File-store is needed only for whole bodies, and costs CPU and disk.
 - **5000 req/s is not a question of the body method**: the baseline already
-  breaks here, and on HTTP/2 a drop loses the rest of the connection. Size the
-  sensor (CPUs, workers) on real traffic first.
+  breaks on 2 CPUs, and on HTTP/2 a drop loses the rest of the connection. Size
+  the sensor (CPUs, workers, `ring-size`) on real traffic first, and find out how
+  many HTTP/2 connections carry it: a proxy or load balancer in front may use
+  only a few.
 
 ## Running
 
 ```bash
 ./bench.sh MODE RATE [DURATION]     # MODE: baseline | pktvars | filestore
 ./bench.sh pktvars 1000 45
+WORKERS=8 RING=100000 ./bench.sh pktvars 5000 30                     # 50 connections
+WORKERS=8 RING=100000 RPS_PER_CONN=1000 ./bench.sh pktvars 5000 30   # 5 connections
 ```
 
 Pulls `nginx:alpine` and builds `h2load:local` (Alpine + nghttp2). Each run
-appends a row to `results/summary.tsv`; `results/<tag>/<mode>-<rate>/` holds the
+appends a row to `results/runs.tsv`; `results/<tag>/<mode>-<rate>-w<workers>-c<connections>[-ring<size>]/` holds the
 h2load output, the CPU samples and `analysis.json` (EVE counts and bytes,
 pktvars lengths per URL and values per alert, engine counters, per-flow http
 counts with the flow's gap flags, file-store totals). Suricata logs go to a
