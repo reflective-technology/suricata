@@ -15,6 +15,21 @@ outputs:
       scripts-dir: /etc/suricata
       scripts:
         - http_custom.lua
+  # Cleartext HTTP/2 (h2c): http_custom.lua only sees HTTP/1, so h2c transactions and the
+  # body-capture alerts go to their own EVE files, which h2c_shipper.py turns into the same
+  # syslog messages. Rotated every minute; the shipper deletes each file once it has read
+  # it and a newer one exists. entrypoint.sh switches this output off (outputs.1) unless
+  # ENABLE_H2C_LOG=true, so keep it second in this list.
+  - eve-log:
+      enabled: yes
+      filetype: regular
+      filename: h2c-eve-%Y%m%d-%H%M.json
+      rotate-interval: minute
+      types:
+        - http2
+        - alert:
+            metadata: yes
+            tagged-packets: no
 
 logging:
   default-log-level: notice
@@ -318,6 +333,16 @@ simulate-ips: no
 # number_of.threads X max-pending-packets X (default-packet-size + ~750 bytes)
 #max-pending-packets: 1024 # 167 MB
 max-pending-packets: 30720
+
+# h2c body capture (entrypoint.sh writes h2c.rules; empty unless ENABLE_H2C_LOG and
+# ENABLE_RAW_CAPTURE are true)
+default-rule-path: /etc/suricata/rules
+rule-files:
+  - h2c.rules
+# Alerts per packet, all rules together (default 15). When the bodies of many HTTP/2
+# streams end in one packet, each needs its own capture alert; the oldest are lost
+# beyond this limit (stats: detect.alert_queue_overflow).
+packet-alert-max: 64
 
 runmode: workers
 

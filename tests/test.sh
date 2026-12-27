@@ -25,3 +25,6 @@ done
 for module in socket json; do 
     lua -e "require('$module')" 2>/dev/null && echo "Test Passed: $module test success" || { echo "$module test failed" && exit 1; }
 done
+
+# h2c shipper: pairing of HTTP/2 body captures, message format, EVE file handling
+python3 -I /tests/test_h2c_shipper.py || { echo "h2c shipper tests failed" && exit 1; }
