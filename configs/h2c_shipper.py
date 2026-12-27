@@ -28,10 +28,17 @@ Environment (same names as http_custom.lua where they mean the same):
   H2C_EVE_GLOB      default /var/log/suricata/h2c-eve-*.json
   H2C_HOLD_SECS     how long a transaction waits for its body alerts, default 2
   H2C_PRINT         "true": print messages to stdout instead of syslog (tests)
+  H2C_WORKERS       worker processes, default 2. The reader splits the EVE lines by
+                    flow_id, so each connection's transactions and alerts stay in one
+                    worker; one worker handles about 5000 transactions/s with bodies
 """
+import collections
 import glob
 import json
 import os
+import re
+import select
+import signal
 import socket
 import sys
 import time
@@ -40,6 +47,8 @@ REQ_SID = 9990101
 RESP_SID = 9990102
 CAPTURE_SIDS = {REQ_SID: "reqbody", RESP_SID: "respbody"}
 STATE_TTL_SECS = 120
+READ_CHUNK = 4 << 20   # bytes read from an EVE file (or a worker pipe) at a time
+QUEUE_HIGH = 16 << 20  # the reader stops reading while a worker has this much queued
 
 
 def env_bool(name, default):
@@ -66,29 +75,23 @@ def lua_json_string(s):
     return json.dumps(s, ensure_ascii=True).replace("/", "\\/")
 
 
-def header_value(headers, name):
-    """First value of a header, case-insensitive (HTTP/2 names are lower case)."""
-    name = name.lower()
-    for h in headers or []:
-        if str(h.get("name", "")).lower() == name:
-            return str(h.get("value", ""))
-    return ""
-
-
-def regular_headers(headers):
-    """Headers without the HTTP/2 pseudo-headers (:method, :path, ...)."""
-    return [h for h in headers or [] if not str(h.get("name", "")).startswith(":")]
-
-
-def headers_size(headers):
-    # each header counted as "Name: Value\r\n", as http_custom.lua does
-    return sum(len(str(h.get("name", ""))) + 2 + len(str(h.get("value", ""))) + 2
-               for h in regular_headers(headers))
-
-
-def raw_headers(headers):
-    return "".join("%s: %s\r\n" % (h.get("name", ""), h.get("value", ""))
-                   for h in regular_headers(headers)) + "\r\n"
+def scan_headers(headers, want_raw):
+    """One pass over an EVE header list:
+    - name (lower case) -> first value, pseudo-headers (:method, :authority, ...) included;
+    - size of the regular headers, each counted as "Name: Value\r\n" as http_custom.lua does;
+    - the regular headers as a raw header block (only when want_raw), else None."""
+    m, size, raw = {}, 0, [] if want_raw else None
+    for h in headers or ():
+        name, value = str(h.get("name", "")), str(h.get("value", ""))
+        lower = name.lower()
+        if lower not in m:
+            m[lower] = value
+        if name[:1] == ":":
+            continue
+        size += len(name) + len(value) + 4
+        if want_raw:
+            raw.append("%s: %s\r\n" % (name, value))
+    return m, size, ("".join(raw) + "\r\n") if want_raw else None
 
 
 def lua_time(ts):
@@ -103,6 +106,38 @@ def to_int(v):
         return None
 
 
+# Fast path for alert lines. An alert repeats the whole http object (every header), but
+# only these fields are needed; decoding just them keeps the single-threaded shipper
+# ahead of 5000 transactions per second. Inside JSON strings a quote is escaped, so
+# '"name":' cannot match text inside a header or a body value.
+_RE_SID = re.compile(rb'"signature_id":(\d+)')
+_RE_FLOW = re.compile(rb'"flow_id":(\d+)')
+_RE_TS = re.compile(rb'"timestamp":"([^"]*)"')
+_RE_STREAM = re.compile(rb'"stream_id":(\d+)')
+_DECODER = json.JSONDecoder()
+
+
+def parse_line(raw):
+    """An EVE line -> the event (alerts of the capture rules reduced to what Joiner uses),
+    or None for lines the shipper does not need."""
+    if b'"event_type":"alert"' in raw:
+        m = _RE_SID.search(raw)
+        if not m or int(m.group(1)) not in CAPTURE_SIDS:
+            return None
+        flow, ts, stream = _RE_FLOW.search(raw), _RE_TS.search(raw), _RE_STREAM.search(raw)
+        # every alert of a packet repeats the same pktvars (with few busy connections, often
+        # many bodies): left undecoded here, Joiner decodes them once per packet
+        i = raw.find(b'"pktvars":')
+        return {"event_type": "alert", "flow_id": int(flow.group(1)) if flow else None,
+                "timestamp": ts.group(1).decode() if ts else None,
+                "alert": {"signature_id": int(m.group(1))},
+                "http": {"http2": {"stream_id": int(stream.group(1)) if stream else None}},
+                "pktvars_raw": raw[i + 10:] if i >= 0 else b"[]"}
+    if b'"event_type":"http"' in raw:
+        return json.loads(raw)
+    return None
+
+
 class Joiner:
     """Pairs capture alerts with their stream and joins them with the http events."""
 
@@ -111,8 +146,9 @@ class Joiner:
         self.clock = clock
         self.groups = {}   # (flow_id, timestamp, sid) -> [alerts seen, last seen]
         self.bodies = {}   # (flow_id, stream_id) -> {"reqbody"/"respbody": value, "_t": seen}
-        self.pending = []  # [(seen, http event)], in arrival order
+        self.pending = collections.deque()  # (seen, http event), in arrival order
         self.unpaired = 0  # alerts whose position had no value (should stay 0)
+        self.next_cleanup = 0.0
 
     def add(self, event):
         t = event.get("event_type")
@@ -131,11 +167,17 @@ class Joiner:
             return
         now = self.clock()
         key = (e.get("flow_id"), e.get("timestamp"), sid)
-        g = self.groups.setdefault(key, [0, now])
+        g = self.groups.get(key)
+        if g is None:   # first alert of this packet and rule: its values serve the whole group
+            if "pktvars_raw" in e:
+                pktvars = _DECODER.raw_decode(e["pktvars_raw"].decode("utf-8", "replace"))[0]
+            else:
+                pktvars = e.get("metadata", {}).get("pktvars", [])
+            g = self.groups[key] = [0, now, [v[name] for v in pktvars if name in v]]
         k = g[0]
         g[0] += 1
         g[1] = now
-        values = [v[name] for v in e.get("metadata", {}).get("pktvars", []) if name in v]
+        values = g[2]
         if k >= len(values):
             self.unpaired += 1
             return
@@ -149,14 +191,16 @@ class Joiner:
         now = self.clock()
         out = []
         while self.pending and (flush or now - self.pending[0][0] >= self.hold):
-            _, e = self.pending.pop(0)
+            _, e = self.pending.popleft()
             stream = to_int(e["http"]["http2"].get("stream_id"))
             b = self.bodies.pop((e.get("flow_id"), stream), {})
             out.append((e, b.get("reqbody"), b.get("respbody")))
-        for key in [key for key, v in self.bodies.items() if now - v["_t"] > STATE_TTL_SECS]:
-            del self.bodies[key]
-        for key in [key for key, v in self.groups.items() if now - v[1] > STATE_TTL_SECS]:
-            del self.groups[key]
+        if now >= self.next_cleanup:   # bodies never claimed, finished alert groups
+            self.next_cleanup = now + 5
+            for key in [key for key, v in self.bodies.items() if now - v["_t"] > STATE_TTL_SECS]:
+                del self.bodies[key]
+            for key in [key for key, v in self.groups.items() if now - v[1] > STATE_TTL_SECS]:
+                del self.groups[key]
         return out
 
 
@@ -169,8 +213,8 @@ class Formatter:
 
     def message(self, e, reqbody, respbody):
         h = e.get("http", {})
-        req_h = h.get("request_headers", [])
-        resp_h = h.get("response_headers", [])
+        req_m, req_hsize, req_raw = scan_headers(h.get("request_headers"), self.raw_capture)
+        resp_m, resp_hsize, resp_raw = scan_headers(h.get("response_headers"), self.raw_capture)
         url = str(h.get("url", ""))
         path, _, query = url.partition("?")
         ext = ""
@@ -179,10 +223,10 @@ class Formatter:
             ext = last.rsplit(".", 1)[-1]
 
         def req(n):
-            return header_value(req_h, n)
+            return req_m.get(n, "")
 
         def resp(n):
-            return header_value(resp_h, n)
+            return resp_m.get(n, "")
 
         authorization, cookie, set_cookie = req("authorization"), req("cookie"), resp("set-cookie")
         if self.redact:
@@ -222,19 +266,19 @@ class Formatter:
             query, ext, h.get("hostname", "") or req(":authority"),
             req("connection"), req("user-agent"), req("accept"),
             req("referer"), req("x-forwarded-for"), req("content-type"),
-            req_ct_len, headers_size(req_h) + req_body_len, h.get("status", "") or resp(":status"),
+            req_ct_len, req_hsize + req_body_len, h.get("status", "") or resp(":status"),
             resp("content-type"), resp_ct_len,
             authorization, req("host") or req(":authority"), resp("etag"), resp("last-modified"),
             resp("server"),
             req("accept-language"), resp("location"), set_cookie, cookie,
             req("x-forwarded-host"), resp("x-powered-by"),
-            headers_size(resp_h) + resp_body_len, 0,
+            resp_hsize + resp_body_len, 0,
             resp_body_len, req_body_len,
             req("x-client-ip"), req("x-real-ip"),
         )
         if self.raw_capture:
             msg += " request_header=%s response_header=%s request_body=%s response_body=%s" % (
-                lua_json_string(raw_headers(req_h)), lua_json_string(raw_headers(resp_h)),
+                lua_json_string(req_raw), lua_json_string(resp_raw),
                 lua_json_string((reqbody or "")[:self.req_max]),
                 lua_json_string((respbody or "")[:self.resp_max]))
         return msg
@@ -305,7 +349,7 @@ class Follower:
                 return []
             self.path = files[0]
             self.f = open(self.path, "rb")
-        data = self.f.read()
+        data = self.f.read(READ_CHUNK)
         if data:
             *complete, self.partial = (self.partial + data).split(b"\n")
             return complete
@@ -324,39 +368,154 @@ class Follower:
         return out
 
 
-def main():
-    body_max = env_int("HTTP_BODY_MAX_SIZE", 1024)
-    fmt = Formatter(
-        req_max=env_int("HTTP_REQUEST_BODY_MAX_SIZE", body_max),
-        resp_max=env_int("HTTP_RESPONSE_BODY_MAX_SIZE", body_max),
-        redact=env_bool("REDACT_SENSITIVE_HEADERS", True),
-        raw_capture=env_bool("ENABLE_RAW_CAPTURE", False),
-    )
-    joiner = Joiner(hold_secs=float(os.getenv("H2C_HOLD_SECS", "2")))
-    follower = Follower(os.getenv("H2C_EVE_GLOB", "/var/log/suricata/h2c-eve-*.json"))
-    if env_bool("H2C_PRINT", False):
-        def emit(m):
-            print(m, flush=True)
-    else:
-        sender = SyslogSender(os.getenv("SYSLOG_HOST", "127.0.0.1"), os.getenv("SYSLOG_PORT", "514"),
-                              env_int("TCP_MAX_RETRIES", 10), env_int("TCP_RETRY_DELAY", 10))
+def shard_of(raw, workers):
+    """Worker for an EVE line: by flow_id, so a transaction and its alerts meet in one
+    worker. None for lines no worker needs."""
+    if b'"event_type":"alert"' not in raw and b'"event_type":"http"' not in raw:
+        return None
+    m = _RE_FLOW.search(raw)
+    return int(m.group(1)) % workers if m else None
 
-        def emit(m):
-            sender.send(syslog_frame(m))
-    while True:
-        lines = follower.lines()
+
+class Pipeline:
+    """Parse, pair, format and send: one per worker (or the whole shipper with one)."""
+
+    def __init__(self):
+        body_max = env_int("HTTP_BODY_MAX_SIZE", 1024)
+        self.fmt = Formatter(
+            req_max=env_int("HTTP_REQUEST_BODY_MAX_SIZE", body_max),
+            resp_max=env_int("HTTP_RESPONSE_BODY_MAX_SIZE", body_max),
+            redact=env_bool("REDACT_SENSITIVE_HEADERS", True),
+            raw_capture=env_bool("ENABLE_RAW_CAPTURE", False),
+        )
+        self.joiner = Joiner(hold_secs=float(os.getenv("H2C_HOLD_SECS", "2")))
+        self.print_only = env_bool("H2C_PRINT", False)
+        self.sender = None if self.print_only else SyslogSender(
+            os.getenv("SYSLOG_HOST", "127.0.0.1"), os.getenv("SYSLOG_PORT", "514"),
+            env_int("TCP_MAX_RETRIES", 10), env_int("TCP_RETRY_DELAY", 10))
+
+    def feed(self, lines):
         for raw in lines:
             if not raw.strip():
                 continue
             try:
-                joiner.add(json.loads(raw))
-            except ValueError:
+                e = parse_line(raw)
+                if e is not None:
+                    self.joiner.add(e)
+            except (ValueError, AttributeError):
                 print("Warning: h2c shipper skipped a line that is not JSON", file=sys.stderr, flush=True)
-        for e, req, resp in joiner.ready():
-            emit(fmt.message(e, req, resp))
-        if not lines:
+
+    def flush(self, final=False):
+        messages = [self.fmt.message(e, req, resp) for e, req, resp in self.joiner.ready(flush=final)]
+        if not messages:
+            return
+        if self.print_only:
+            for m in messages:
+                print(m, flush=True)
+        else:  # one write per batch; a lost batch counts once in sender.dropped
+            self.sender.send("".join(syslog_frame(m) for m in messages))
+
+
+def run_worker(fd):
+    """Reads EVE lines from the reader's pipe until it closes."""
+    pipeline, partial, eof = Pipeline(), b"", False
+    while not eof:
+        ready, _, _ = select.select([fd], [], [], 0.2)
+        if ready:
+            data = os.read(fd, READ_CHUNK)
+            if data:
+                *complete, partial = (partial + data).split(b"\n")
+                pipeline.feed(complete)
+            else:
+                eof = True
+        pipeline.flush(final=eof)
+
+
+def main():
+    follower = Follower(os.getenv("H2C_EVE_GLOB", "/var/log/suricata/h2c-eve-*.json"))
+    workers = max(1, env_int("H2C_WORKERS", 2))
+    if workers == 1:
+        pipeline = Pipeline()
+        while True:
+            lines = follower.lines()
+            pipeline.feed(lines)
+            pipeline.flush()
+            if not lines:
+                time.sleep(0.2)
+    # one reader (this process) and WORKERS forked workers, each with its own pipe and
+    # syslog connection. A worker that dies breaks the reader's write and ends the
+    # shipper; entrypoint.sh starts it again. When the reader ends, the workers see
+    # their pipe close, send what they hold and exit.
+    pipes = []
+    for _ in range(workers):
+        r, w = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            os.close(w)
+            for other in pipes:
+                os.close(other)
+            try:
+                run_worker(r)
+            finally:
+                os._exit(0)
+        os.close(r)
+        pipes.append(w)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    # Non-blocking writes with a queue per worker: a worker that is behind must not keep
+    # the others waiting. The files are read on only while every queue is short.
+    outs = [OutQueue(w) for w in pipes]
+    while True:
+        lines = []
+        if all(len(q) < QUEUE_HIGH for q in outs):
+            lines = follower.lines()
+            batches = [[] for _ in range(workers)]
+            for raw in lines:
+                k = shard_of(raw, workers)
+                if k is not None:
+                    batches[k].append(raw)
+            for q, batch in zip(outs, batches):
+                if batch:
+                    q.put(b"\n".join(batch) + b"\n")
+        busy = [q for q in outs if len(q)]
+        if busy:
+            _, writable, _ = select.select([], [q.fd for q in busy], [], 0.2)
+            for q in busy:
+                if q.fd in writable:
+                    q.write()
+        elif not lines:
             time.sleep(0.2)
 
+
+class OutQueue:
+    """Bytes waiting for one worker's pipe (non-blocking write end)."""
+
+    def __init__(self, fd):
+        self.fd = fd
+        os.set_blocking(fd, False)
+        self.chunks = collections.deque()
+        self.offset = 0      # bytes of chunks[0] already written
+        self.size = 0
+
+    def __len__(self):
+        return self.size
+
+    def put(self, data):
+        self.chunks.append(data)
+        self.size += len(data)
+
+    def write(self):
+        while self.chunks:
+            view = memoryview(self.chunks[0])[self.offset:]
+            try:
+                n = os.write(self.fd, view)
+            except BlockingIOError:
+                return
+            self.size -= n
+            if n < len(view):
+                self.offset += n
+                return
+            self.chunks.popleft()
+            self.offset = 0
 
 if __name__ == "__main__":
     main()

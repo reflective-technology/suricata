@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Unit tests for configs/h2c_shipper.py (stdlib only): python3 tests/test_h2c_shipper.py"""
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import tempfile
@@ -99,6 +101,61 @@ class PairingTest(unittest.TestCase):
         self.assertEqual(j.ready(), [])
 
 
+class ParseLineTest(unittest.TestCase):
+    def test_alert_fast_path_matches_full_decode(self):
+        # a header and a body value that look like the fields, as EVE escapes them
+        e = alert(s.RESP_SID, 7, ['x "stream_id":9 "flow_id":3 \u4e2d', "b2"], "respbody", flow=42)
+        e["http"]["request_headers"] = [{"name": "x", "value": '"signature_id":1'}]
+        raw = json.dumps(e, separators=(",", ":")).encode()
+        got = s.parse_line(raw)
+        self.assertEqual(got["flow_id"], 42)
+        self.assertEqual(got["timestamp"], e["timestamp"])
+        self.assertEqual(got["alert"]["signature_id"], s.RESP_SID)
+        self.assertEqual(got["http"]["http2"]["stream_id"], 7)
+        j = s.Joiner(hold_secs=0)   # pktvars are decoded by Joiner, once per packet
+        j.add(got)
+        j.add(http(7, flow=42))
+        self.assertEqual([p for _, _, p in j.ready()], ["b2"])
+
+    def test_other_lines_are_skipped(self):
+        other = alert(1, 1, ["v"], "respbody")
+        self.assertIsNone(s.parse_line(json.dumps(other, separators=(",", ":")).encode()))
+        self.assertIsNone(s.parse_line(b'{"event_type":"stats","stats":{}}'))
+        h = http(3)
+        self.assertEqual(s.parse_line(json.dumps(h, separators=(",", ":")).encode()), h)
+
+
+class WorkerTest(unittest.TestCase):
+    def test_shard_keeps_a_flow_together_and_skips_other_lines(self):
+        line = lambda e: json.dumps(e, separators=(",", ":")).encode()
+        for flow in (1, 2, 7, 2 ** 52 + 3):
+            got = {s.shard_of(line(http(1, flow=flow)), 3),
+                   s.shard_of(line(alert(s.REQ_SID, 1, ["b"], "reqbody", flow=flow)), 3)}
+            self.assertEqual(got, {flow % 3})
+        self.assertIsNone(s.shard_of(b'{"event_type":"stats","stats":{}}', 3))
+
+    @unittest.skipUnless(hasattr(os, "fork"), "select() on a pipe needs a POSIX system")
+    def test_worker_sends_what_it_holds_when_the_pipe_closes(self):
+        r, w = os.pipe()
+        lines = [alert(s.REQ_SID, 1, ["body-1"], "reqbody"), http(1)]
+        os.write(w, b"".join(json.dumps(e, separators=(",", ":")).encode() + b"\n" for e in lines))
+        os.close(w)
+        old = {k: os.environ.get(k) for k in ("H2C_PRINT", "ENABLE_RAW_CAPTURE", "H2C_HOLD_SECS")}
+        os.environ.update(H2C_PRINT="true", ENABLE_RAW_CAPTURE="true", H2C_HOLD_SECS="60")
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                s.run_worker(r)   # hold time 60 s, but the pipe closed: flushed at once
+        finally:
+            os.close(r)
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        self.assertIn('request_body="body-1"', out.getvalue())
+
+
 class FormatTest(unittest.TestCase):
     def test_message_matches_lua_layout(self):
         f = s.Formatter(req_max=5, resp_max=1024, redact=True, raw_capture=True)
@@ -127,6 +184,23 @@ class FormatTest(unittest.TestCase):
     def test_missing_bodies_are_empty(self):
         m = s.Formatter(raw_capture=True).message(http(1), None, None)
         self.assertTrue(m.endswith('request_body="" response_body=""'), m)
+
+
+class GroupTest(unittest.TestCase):
+    def test_pktvars_decoded_once_per_packet(self):
+        clock = Clock()
+        j = s.Joiner(hold_secs=0, clock=clock)
+        vals = ["b1", "b3", "b5"]
+        line = lambda st: json.dumps(alert(s.REQ_SID, st, vals, "reqbody"), separators=(",", ":")).encode()
+        first = s.parse_line(line(5))
+        j.add(first)
+        later = [s.parse_line(line(3)), s.parse_line(line(1))]
+        for e in later:
+            e["pktvars_raw"] = b"not json"   # would fail if decoded again
+            j.add(e)
+        for st in (1, 3, 5):
+            j.add(http(st))
+        self.assertEqual([r for _, r, _ in j.ready()], ["b1", "b3", "b5"])
 
 
 class FollowerTest(unittest.TestCase):
