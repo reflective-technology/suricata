@@ -234,7 +234,12 @@ stream:
   inline: auto
   reassembly:
     memcap: 6gb
-    depth: 1mb
+    # 0 = no depth limit. With a limit, everything past it on a connection direction is not
+    # reassembled: on a keep-alive connection later responses are cut or not parsed at all,
+    # and an HTTP/2 connection (thousands of requests on one connection) loses every request
+    # after its first 1 MB. Same change as on line/v8.0.7 (6599826). Memory stays bounded by
+    # the memcaps above.
+    depth: 0
     toserver-chunk-size: 2560
     toclient-chunk-size: 2560
     randomize-chunk-size: yes
