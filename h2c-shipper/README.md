@@ -49,16 +49,40 @@ Start the shipper and change Logstash **before** Suricata.
 ```
 
 **3. Suricata**: mount `h2-body.rules` as `/etc/suricata/rules/h2-body.rules`, then in
-`suricata.yaml` change the list of the HTTP/2 eve-log and add the alerts:
+`suricata.yaml` replace the HTTP/2 eve-log with two, one for the transactions and one
+for the alerts:
 
 ```yaml
+  - eve-log:
+      enabled: yes
+      filetype: redis
+      redis:
+        server: 127.0.0.1
+        port: 6379
+        mode: rpush
         key: suricata-h2
+        async: true
       types:
         - http2
+  - eve-log:
+      enabled: yes
+      filetype: redis
+      redis:             # same as above
+        server: 127.0.0.1
+        port: 6379
+        mode: rpush
+        key: suricata-h2
+        async: true
+      types:
         - alert:
             metadata: yes
             tagged-packets: no
 ```
+
+Not both types in one eve-log: all capture threads share one connection and one lock
+per eve-log, and at 5000 requests/s that stalled Suricata until it lost packets.
+`pipelining` has no effect with `async: true`. With `async: false` it works and is
+cheaper, but then a Valkey that hangs stops the capture; see Measured.
 
 and load the rules (add the file if `rule-files` exists already):
 
@@ -71,6 +95,18 @@ rule-files:
 `stream.reassembly.depth` must be `0`, or long HTTP/2 connections stop being
 recorded once they pass it. The third rule never matches but must stay: without a
 `file.data` rule, Suricata 7.0 captures only the first piece of a body.
+
+In `af-packet`, for the capture interface:
+
+```yaml
+    ring-size: 100000
+    block-size: 1048576
+    block-timeout: 100
+```
+
+This lets Suricata pause for 4 s without losing a packet, for 153 MB per capture
+thread. With `ring-size: 16384` and the default `block-timeout` of 10 ms it is under
+0.6 s; see Measured.
 
 The sizes `{1,5120}` and `{1,1024}` in `h2-body.rules` set how much is captured, at
 most about 32 KB.
@@ -126,4 +162,59 @@ work off a full list:
 | 5 | 4 | about 64 000 |
 | 5 | 1 | about 40 000 |
 
-Not measured: a sensor under live traffic.
+### Live traffic
+
+2026-12-29, Suricata 7.0.11 with 8 capture threads and `ring-size: 100000`, on a shared
+72-CPU server (load average 40 to 50), captured from a Docker network interface. 80 %
+GET, 20 % POST with a 2 KB body, 10 requests at a time per connection. Every request had
+its own id, so each logged body was checked against its request. No body was ever
+attached to the wrong request.
+
+| requests/s | connections | eve-logs | runs | transactions lost | kernel drops |
+|---|---|---|---|---|---|
+| 1000 | 50 | one, async | 1 | 0 | 0 |
+| 2500 | 50 | one, async | 1 | 0 | 0 |
+| 5000 | 50 | one, async | 3 | 22 to 30 % | 20 901 to 49 930 |
+| 5000 | 50 | **two, async** | 4 | **0** | **0** |
+| 5000 | 50 | one, `async: false` | 3 | 0 | 0 |
+| 5000 | 5 | two, async | 2 | 0, 23 % | 0, 24 585 |
+| 5000 | 5 | one, `async: false` | 2 | 0, 43 % | 0, 19 506 |
+
+- The losses are Suricata's: a dropped packet ends the parsing of that connection. The
+  shipper delivered everything it received.
+- At 5000/s the shipper used about 1.1 CPUs and 83 MB, Valkey 0.65 CPUs, and records left
+  the shipper 2.1 s (median) to 3.2 s after the packet. The input list stayed under 1000.
+- Over 5 connections several can land on one capture thread and fill it. Those runs used
+  50 requests at a time.
+- Valkey frozen for 5 s at 2500/s: with two async eve-logs 106 of 62 500 transactions were
+  lost, 55 written twice, and 8 % had no response body (their alerts came after the hold). With
+  `async: false` 57 % were lost, because every connection got a gap.
+
+### Capture buffer
+
+2026-12-30, same setup, two async eve-logs. A block is closed after `block-timeout` even
+when it is nearly empty, so with the default 10 ms most of the ring stays unused. At
+5000/s over 50 connections, with Suricata stopped on purpose for growing times:
+
+| ring-size | block-timeout | memory per thread | no loss at | loss at |
+|---|---|---|---|---|
+| 16384 | 10 (default) | 26 MB | 0.35 s | 0.55 s |
+| 16384 | 100 | 26 MB | 1.2 s | 2.2 s |
+| 100000 | 10 (default) | 153 MB | 1.3 s | 2.2 s |
+| 100000 | 100 | 153 MB | 4.2 s | - |
+
+Without stopping it, 34 to 40 s at 5000/s:
+
+| ring-size | block-timeout | capture threads | runs with loss |
+|---|---|---|---|
+| 16384 | 10 | 8 | 2 of 5 |
+| 16384 | 10 | 16 | 2 of 6 |
+| 16384 | 100 | 8 | 0 of 5 |
+| 16384 | 100 | 16 | 0 of 3 |
+| 100000 | 10 | 8 | 0 of 5 |
+| 100000 | 100 | 16 | 0 of 5 |
+
+2500/s with `ring-size: 16384` and the default timeout: no loss in 2 runs. `block-timeout:
+100` adds up to 0.1 s of delay.
+
+Not measured: a physical mirror port, a sensor's full `suricata.yaml`, Logstash at this rate.
