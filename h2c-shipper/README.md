@@ -48,7 +48,9 @@ Start the shipper and change Logstash **before** Suricata.
       "[eve][http][response_body]" => "raw_response_body"
 ```
 
-**3. Suricata**: mount `h2-body.rules` as `/etc/suricata/rules/h2-body.rules`, then in
+**3. Suricata**: mount `h2-body.rules` as `/etc/suricata/rules/h2-body.rules`, **not
+read-only**: the image's entrypoint changes the owner of everything below `/etc/suricata`
+and exits when it cannot, so the container would restart forever. Then in
 `suricata.yaml` replace the HTTP/2 eve-log with two, one for the transactions and one
 for the alerts:
 
@@ -216,5 +218,24 @@ Without stopping it, 34 to 40 s at 5000/s:
 
 2500/s with `ring-size: 16384` and the default timeout: no loss in 2 runs. `block-timeout:
 100` adds up to 0.1 s of delay.
+
+### 72 capture threads
+
+2026-12-31, the same server, the setup above (`threads: auto`, `ring-size: 100000`,
+`block-timeout: 100`, `depth: 0`, two eve-logs), the image's own entrypoint, Suricata limited
+to 16 CPUs:
+
+| requests/s | connections | runs | transactions lost | kernel drops |
+|---|---|---|---|---|
+| 1000 | 5 | 1 | 0 | 0 |
+| 2500 | 5 | 2 | 0 | 0 |
+| 2500 | 50 | 1 | 0 | 0 |
+| 5000 | 5 | 2 | 0 | 0 |
+| 5000 | 50 | 3 | 0 | 0 |
+
+Every body was on its own request; 10 of 820 000 responses had none, because their packet
+raised more than 15 alerts. Suricata took about 28 s to start and records nothing until
+then. `docker stats` showed 5.8 GB, without the capture buffers: the host had about 15 GB
+less available.
 
 Not measured: a physical mirror port, a sensor's full `suricata.yaml`, Logstash at this rate.
