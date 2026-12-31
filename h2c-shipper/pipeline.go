@@ -14,7 +14,8 @@ type source interface {
 	Pop(ctx context.Context, n int) ([]string, error)
 }
 
-// sink takes finished records. When it returns an error the same batch is sent again.
+// sink takes finished records. When it returns an error the same batch is sent again,
+// except after errDropped.
 type sink interface {
 	Push(ctx context.Context, records [][]byte) error
 }
@@ -27,7 +28,8 @@ type options struct {
 	idle         time.Duration // wait when the source is empty
 	retry        time.Duration // wait after an error
 	drain        time.Duration // time to deliver what is held when stopping
-	rewriter     rewriter
+	convert      func(transaction) ([]byte, error)
+	passOthers   bool // forward records that are not HTTP/2 transactions
 }
 
 type counters struct {
@@ -44,9 +46,9 @@ type job struct {
 
 // run moves records from src to dst until ctx ends, then delivers what it still holds.
 //
-//	reader -> shard (by flow_id) x workers -> rewriter x workers -> writer
+//	reader -> shard (by flow_id) x workers -> convert x workers -> writer
 //
-// A connection has one shard, so the costly part, rewriting the JSON, is done after it.
+// A connection has one shard, so the costly part, converting the JSON, is done after it.
 //
 // Channels are short: when dst is away the writer retries, the shards block and the
 // reader stops, so records wait in src rather than in this process.
@@ -65,7 +67,7 @@ func run(ctx context.Context, src source, dst sink, o options, c *counters) {
 		rw.Add(1)
 		go func() {
 			defer rw.Done()
-			rewriteAll(joined, out, o, c)
+			convertAll(joined, out, o, c)
 		}()
 	}
 	written := make(chan struct{})
@@ -129,15 +131,15 @@ func read(ctx context.Context, src source, shards []chan job, o options, c *coun
 	}
 }
 
-func rewriteAll(in <-chan []transaction, out chan<- [][]byte, o options, c *counters) {
+func convertAll(in <-chan []transaction, out chan<- [][]byte, o options, c *counters) {
 	for txs := range in {
 		batch := make([][]byte, 0, len(txs))
 		for _, t := range txs {
-			r, err := o.rewriter.rewrite(t)
+			r, err := o.convert(t)
 			if err != nil {
 				// Not forwarded: its secrets and other requests' bodies are still in it.
 				if n := c.bad.Add(1); n == 1 || n%1000 == 0 {
-					log.Printf("dropped an HTTP/2 record that cannot be rewritten (%d so far): %v", n, err)
+					log.Printf("dropped an HTTP/2 record that cannot be converted (%d so far): %v", n, err)
 				}
 				continue
 			}
@@ -175,6 +177,10 @@ func shard(in <-chan job, joined chan<- []transaction, out chan<- [][]byte, o op
 			for _, l := range w.lines {
 				switch l.kind {
 				case kindPass:
+					if !o.passOthers {
+						c.dropped.Add(1)
+						continue
+					}
 					c.passed.Add(1)
 					pass = append(pass, l.raw)
 				case kindHTTP2:
@@ -214,6 +220,11 @@ func write(ctx context.Context, out <-chan [][]byte, dst sink, o options, c *cou
 				batch = batch[n:]
 				continue
 			}
+			if errors.Is(err, errDropped) {
+				c.lost.Add(uint64(n))
+				batch = batch[n:]
+				continue
+			}
 			if wctx.Err() != nil {
 				c.lost.Add(uint64(len(batch)))
 				break
@@ -232,5 +243,7 @@ func sleep(ctx context.Context, d time.Duration) {
 	case <-time.After(d):
 	}
 }
+
+var errDropped = errors.New("the server is away: records dropped")
 
 var errSameKey = errors.New("INPUT_KEY and OUTPUT_KEY are the same list: the shipper would read its own output")

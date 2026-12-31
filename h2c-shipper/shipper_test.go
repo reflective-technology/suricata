@@ -285,7 +285,7 @@ func records(t testing.TB) []string {
 
 func testOptions() options {
 	return options{hold: 50 * time.Millisecond, workers: 3, batch: 20, idle: time.Millisecond,
-		retry: time.Millisecond, drain: time.Second, rewriter: rewriter{true, true}}
+		retry: time.Millisecond, drain: time.Second, convert: rewriter{true, true}.rewrite, passOthers: true}
 }
 
 func runAll(m *memory, o options) *counters {

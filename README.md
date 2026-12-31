@@ -61,7 +61,7 @@ A containerized [Suricata 7.0](https://suricata.io/) that forwards HTTP traffic 
 | `HTTP_REQUEST_BODY_MAX_SIZE` | `HTTP_BODY_MAX_SIZE` | h2c only: bytes of the request body to capture (at most 65535)     |
 | `HTTP_RESPONSE_BODY_MAX_SIZE`| `HTTP_BODY_MAX_SIZE` | h2c only: bytes of the response body to capture (at most 65535)    |
 | `H2C_HOLD_SECS`              | `2`         | h2c only: seconds a transaction waits for its body captures before it is sent |
-| `H2C_WORKERS`                | `2`         | h2c only: shipper worker processes (connections are split between them) |
+| `H2C_WORKERS`                | `4`         | h2c only: shipper workers (connections are split between them) |
 
 See [Migrating from older versions](#migrating-from-older-versions) if you're upgrading an existing deployment.
 
@@ -98,18 +98,17 @@ only, so cleartext HTTP/2 transactions are not shipped at all. With `ENABLE_H2C_
 - Suricata writes HTTP/2 transactions (and, with `ENABLE_RAW_CAPTURE=true`, alerts of the
   body-capture rules that `entrypoint.sh` generates into `/etc/suricata/rules/h2c.rules`) to
   `/var/log/suricata/h2c-eve-*.json`, a new file every minute;
-- `h2c_shipper.py` follows those files, joins each transaction with its bodies on
-  `flow_id` + HTTP/2 stream id, sends the same syslog message as the Lua script with
-  `version="HTTP/2"`, and deletes each file once it has read it. One process reads the
-  files and hands each connection's lines to one of `H2C_WORKERS` processes, each with
-  its own syslog connection.
+- `h2c-shipper syslog` ([h2c-shipper](h2c-shipper/README.md)) follows those files, joins each
+  transaction with its bodies on `flow_id` + HTTP/2 stream id, sends the same syslog message
+  as the Lua script with `version="HTTP/2"`, and deletes each file once it has read it. Each
+  connection stays on one of its `H2C_WORKERS` workers. While the syslog server is away,
+  messages are dropped, as the Lua script does.
 
 Load test (`tests/h2c_bench.sh`: 80 % GET of five files, 20 % 2 KB POST; 8 Suricata
 workers; a shared server, Docker veth) with `ENABLE_RAW_CAPTURE=true`: every
 transaction and body was shipped at 5000 requests/s over 50 connections and over
-5 connections. Suricata used about 1.4 CPUs (0.7 with h2c off) and the shipper about
-2. One connection is always handled by one shipper worker, which keeps up with about
-5000 transactions/s with bodies, so more workers help with many connections only.
+5 connections. Suricata used about 1.5 CPUs (0.7 with h2c off) and the shipper about 0.8
+(0.4 at 2500 requests/s).
 With few busy connections the EVE files grow to about 37 MB/s at 5000 requests/s,
 because every capture alert of a packet repeats the bodies of all its streams.
 

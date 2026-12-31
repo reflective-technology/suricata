@@ -11,7 +11,7 @@
 #   KEEP_EVE=<file>: debugging, the shipper reads nothing and the EVE is copied there
 #
 # Appends one row to $OUT/runs.tsv (default ./h2c-bench-out): CPU seconds per second
-# of Suricata and of h2c_shipper.py over the load, requests sent, h2c messages
+# of Suricata and of h2c-shipper over the load, requests sent, h2c messages
 # received by the syslog sink, and how many of them carry a body.
 # Needs nginx:alpine, python:3.12-alpine and h2load:local.
 set -euo pipefail
@@ -131,9 +131,9 @@ sleep 5
 ticks() {
   docker exec h2c-bench-suricata sh -c '
     s=$(awk "{print \$14+\$15}" /proc/1/stat)
-    h=0   # every shipper process: the reader and its workers
+    h=0   # the shipper
     for d in /proc/[0-9]*; do
-      grep -qs h2c_shipper "$d/cmdline" && h=$((h + $(awk "{print \$14+\$15}" "$d/stat")))
+      grep -qs /h2c-shipper "$d/cmdline" && h=$((h + $(awk "{print \$14+\$15}" "$d/stat")))
     done
     echo "$s $h"'
 }

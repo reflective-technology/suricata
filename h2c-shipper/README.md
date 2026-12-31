@@ -1,7 +1,14 @@
 # h2c-shipper
 
 Adds request and response bodies to the cleartext HTTP/2 (h2c) transactions of a
-sensor that ships EVE through Valkey. HTTP/1.1 is not touched.
+sensor. HTTP/1.1 is not touched. One program, two modes:
+
+| Command | Reads | Writes | Runs |
+|---|---|---|---|
+| `h2c-shipper` | a Valkey list | EVE `http` events to another list | in its own container, for sensors that ship EVE through Valkey |
+| `h2c-shipper syslog` | EVE files | the messages of `http_custom.lua` over TCP | inside the sensor image, see [Syslog mode](#syslog-mode) |
+
+The rest of this page is about the Valkey mode, except for that section.
 
 ```
 Suricata ─ list suricata-h2 ─→ h2c-shipper ─ list suricata ─→ Logstash (pcap_eve)
@@ -141,6 +148,23 @@ Once a minute it logs its totals. Watch:
 
 A normal stop delivers what is held; a few transactions around it may lack a body. A
 crash loses the transactions of about the last `H2C_HOLD_SECS`.
+
+## Syslog mode
+
+`entrypoint.sh` of the sensor image starts it when `ENABLE_H2C_LOG=true`. It follows
+`h2c-eve-*.json`, deletes each file once it has read it and Suricata has moved on to the
+next, and sends one message per transaction. The environment variables are in the
+[sensor's README](../README.md#environment-variables); also `H2C_EVE_GLOB` (the files) and
+`H2C_PRINT=true` (messages to stdout, for tests).
+
+Unlike the Valkey mode:
+
+- While the syslog server is away, messages are dropped and counted in `lost`, as the Lua
+  script does. Waiting would let the EVE files fill the disk.
+- Passwords in URLs and bodies are not masked here; Logstash does that for this path.
+- `waiting` is the number of EVE files, 1 when it keeps up.
+- After a restart it reads the current file from the start, so up to a minute of
+  transactions is sent twice.
 
 ## Limits
 

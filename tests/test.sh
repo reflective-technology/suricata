@@ -26,5 +26,7 @@ for module in socket json; do
     lua -e "require('$module')" 2>/dev/null && echo "Test Passed: $module test success" || { echo "$module test failed" && exit 1; }
 done
 
-# h2c shipper: pairing of HTTP/2 body captures, message format, EVE file handling
-python3 -I /tests/test_h2c_shipper.py || { echo "h2c shipper tests failed" && exit 1; }
+# h2c shipper: its Go tests run while the image is built; here, that the binary runs in it
+echo '{"event_type":"http","flow_id":1,"timestamp":"2026-12-27T01:02:03.5+0000","http":{"url":"/h2c","http2":{"stream_id":1}}}' > /tmp/h2c-test.json
+H2C_PRINT=true H2C_HOLD_SECS=0 H2C_EVE_GLOB=/tmp/h2c-test.json timeout 3 h2c-shipper syslog 2>/dev/null | grep -q 'version="HTTP/2" uri_path="/h2c"' \
+    && echo "Test Passed: h2c-shipper" || { echo "h2c-shipper test failed" && exit 1; }
