@@ -93,7 +93,9 @@ services:
 ### HTTP/2 (h2c)
 
 `http_custom.lua` only sees HTTP/1: on Suricata 7.x the Lua transaction logger is HTTP/1
-only, so cleartext HTTP/2 transactions are not shipped at all. With `ENABLE_H2C_LOG=true`:
+only, so cleartext HTTP/2 transactions are not shipped at all. With `ENABLE_H2C_LOG=true`
+(a `suricata.yaml` of your own needs the h2c `eve-log`, the rule file and the `depth: 0` of
+[configs/suricata.yaml](configs/suricata.yaml); the `eve-log` must be the second output):
 
 - Suricata writes HTTP/2 transactions (and, with `ENABLE_RAW_CAPTURE=true`, alerts of the
   body-capture rules that `entrypoint.sh` generates into `/etc/suricata/rules/h2c.rules`) to

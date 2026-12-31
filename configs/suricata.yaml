@@ -16,12 +16,12 @@ outputs:
       scripts:
         - http_custom.lua
   # Cleartext HTTP/2 (h2c): http_custom.lua only sees HTTP/1, so h2c transactions and the
-  # body-capture alerts go to their own EVE files, which h2c_shipper.py turns into the same
+  # body-capture alerts go to their own EVE files, which h2c-shipper turns into the same
   # syslog messages. Rotated every minute; the shipper deletes each file once it has read
-  # it and a newer one exists. entrypoint.sh switches this output off (outputs.1) unless
+  # it and a newer one exists. entrypoint.sh switches this output on (outputs.1) when
   # ENABLE_H2C_LOG=true, so keep it second in this list.
   - eve-log:
-      enabled: yes
+      enabled: no
       filetype: regular
       filename: h2c-eve-%Y%m%d-%H%M.json
       rotate-interval: minute

@@ -3,7 +3,9 @@
 # HTTP/2 (h2c) transactions, which http_custom.lua cannot see on 7.x:
 #   - writes /etc/suricata/rules/h2c.rules (body-capture rules sized from the env)
 #   - starts "h2c-shipper syslog", which follows the h2c EVE files and sends syslog
-# Otherwise the h2c eve-log output is switched off and no rule is loaded.
+#   - switches on the h2c eve-log output, the second one in suricata.yaml
+# Otherwise it adds nothing to the command line, so that a suricata.yaml from before h2c
+# (mounted, or kept in an old volume) still starts.
 set -eu
 
 RULES_DIR=/etc/suricata/rules
@@ -35,15 +37,20 @@ alert http2 any any -> any any (msg:"H2C response body capture"; flow:to_client;
 alert http2 any any -> any any (msg:"H2C file.data enabler"; flow:to_client; file.data; content:"|00|h2c-file-data-enabler|00 ff|"; noalert; sid:9990103; rev:1;)
 EOF
     fi
+    if ! grep -q 'h2c-eve-' /etc/suricata/suricata.yaml; then
+        echo "Error: ENABLE_H2C_LOG=true needs the h2c eve-log as the second output in" \
+            "/etc/suricata/suricata.yaml; take it from the image's own file" >&2
+        exit 1
+    fi
     # restarted if it exits, or the EVE files would pile up
     (while true; do
         /usr/local/bin/h2c-shipper syslog || true
         echo "Warning: h2c shipper exited, restarting in 5 s" >&2
         sleep 5
     done) &
-    exec /docker-entrypoint.sh "$@"
+    exec /docker-entrypoint.sh "$@" --set outputs.1.eve-log.enabled=yes
     ;;
 *)
-    exec /docker-entrypoint.sh "$@" --set outputs.1.eve-log.enabled=no
+    exec /docker-entrypoint.sh "$@"
     ;;
 esac
