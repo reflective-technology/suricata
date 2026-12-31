@@ -1,0 +1,3 @@
+alert http2 any any -> any any (msg:"H2C request body capture"; flow:to_server; http.request_body; pcre:"/^(?P<pkt_reqbody>.{1,5120})/s"; sid:9990101; rev:1;)
+alert http2 any any -> any any (msg:"H2C response body capture"; flow:to_client; http.response_body; pcre:"/^(?P<pkt_respbody>.{1,1024})/s"; sid:9990102; rev:1;)
+alert http2 any any -> any any (msg:"H2C file.data enabler"; flow:to_client; file.data; content:"|00|h2c-file-data-enabler|00 ff|"; noalert; sid:9990103; rev:1;)
